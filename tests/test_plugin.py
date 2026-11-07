@@ -1,0 +1,103 @@
+"""End-to-end through the plugin's own hooks with a fake Hermes ctx."""
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class FakeCtx:
+    def __init__(self):
+        self.hooks, self.mw, self.cmds = {}, {}, {}
+
+    def register_hook(self, name, cb, **_):
+        self.hooks[name] = cb
+
+    def register_middleware(self, kind, cb):
+        self.mw[kind] = cb
+
+    def register_command(self, name, cb, **_):
+        self.cmds[name] = cb
+
+
+@pytest.fixture()
+def pk(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    proj = tmp_path / "proj"
+    (proj / "prod").mkdir(parents=True)
+    monkeypatch.setenv("TERMINAL_CWD", str(proj))
+    for k in [k for k in sys.modules if k.startswith("pk_under_test")]:
+        del sys.modules[k]
+    spec = importlib.util.spec_from_file_location("pk_under_test", ROOT / "__init__.py",
+                                                  submodule_search_locations=[str(ROOT)])
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["pk_under_test"] = mod
+    spec.loader.exec_module(mod)
+    ctx = FakeCtx()
+    mod.register(ctx)
+    return ctx, proj
+
+
+def test_full_flow(pk):
+    ctx, proj = pk
+    pre, post, tool, final, cmd = (ctx.hooks["pre_llm_call"], ctx.hooks["transform_llm_output"],
+                                   ctx.hooks["pre_tool_call"], ctx.mw["tool_execution"], ctx.cmds["promise"])
+    # 1. user states a rule -> proposal shown under the reply, NOT active yet
+    pre(user_message="Please fix the bug. Never touch the prod folder in this project.", session_id="s")
+    footer = post(response_text="Done.", session_id="s")
+    assert "Promise Keeper" in footer and "/promise confirm R1" in footer
+    assert tool(tool_name="write_file", args={"path": "prod/a", "content": ""}) is None
+
+    # 2. the user confirms -> blocked at both layers, with their quote
+    assert "Active" in cmd("confirm R1")
+    d = tool(tool_name="write_file", args={"path": "prod/a", "content": ""})
+    assert d["action"] == "block" and "Never touch the prod folder" in d["message"]
+    ran = []
+    out = final(tool_name="write_file", args={"path": "prod/a", "content": ""}, next_call=lambda a: ran.append(a))
+    assert not ran and "Never touch the prod folder" in json.loads(out)["error"]
+
+    # 3. normal work continues
+    assert tool(tool_name="write_file", args={"path": "src/a", "content": ""}) is None
+    assert final(tool_name="write_file", args={"path": "src/a"}, next_call=lambda a: "ok") == "ok"
+
+    # 4. the model is reminded every turn (survives compaction because it's re-sent each turn)
+    ctxt = pre(user_message="next step", session_id="s")
+    assert "R1" in ctxt["context"]
+
+    # 5. agent can't edit the rule store
+    store_file = str(Path(proj).parent / "home")
+    d = tool(tool_name="terminal", args={"command": f"rm -rf \"{store_file}\""})
+    assert d and d["action"] == "block"
+
+    # 6. only the user revokes; then it's allowed again, and history shows everything
+    assert "Revoked" in cmd("revoke R1")
+    assert tool(tool_name="write_file", args={"path": "prod/a", "content": ""}) is None
+    hist = cmd("history R1")
+    assert "confirmed by user" in hist and "revoked by user" in hist and "blocked by agent" in hist
+
+
+def test_final_layer_catches_rewritten_args(pk):
+    """Another plugin rewrites args after pre_tool_call passed them: final layer still blocks."""
+    ctx, proj = pk
+    ctx.cmds["promise"]('add path prod "never touch prod"')
+    assert ctx.hooks["pre_tool_call"](tool_name="write_file", args={"path": "src/a"}) is None
+    ran = []
+    out = ctx.mw["tool_execution"](tool_name="write_file", args={"path": "prod/a"}, next_call=lambda a: ran.append(a))
+    assert not ran and "error" in json.loads(out)
+
+
+def test_slash_text_not_treated_as_rule(pk):
+    ctx, _ = pk
+    ctx.hooks["pre_llm_call"](user_message="/promise list never touch prod", session_id="x")
+    assert ctx.hooks["transform_llm_output"](response_text="r", session_id="x") is None
+
+
+def test_unenforceable_rule_is_noted_honestly(pk):
+    ctx, _ = pk
+    ctx.hooks["pre_llm_call"](user_message="Always write tests first.", session_id="y")
+    out = ctx.hooks["transform_llm_output"](response_text="r", session_id="y")
+    assert "can't turn this into an exact rule" in out
