@@ -4,7 +4,7 @@ manifest_version: 2
 description: "Tell Hermes a rule once. It's enforced on every tool call, quoting your own words, and only you can change it."
 author: Mohith
 license: MIT
-requires_hermes: ">=0.22.0"
+requires_hermes: ">=0.23.0"
 provides_hooks: [pre_llm_call, transform_llm_output, pre_tool_call]
 provides_middleware: [tool_execution]
 tags: [safety, rules, guardrails, reliability]

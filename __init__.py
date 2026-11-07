@@ -53,14 +53,42 @@ def _cwd() -> str:
     return os.environ.get("TERMINAL_CWD") or os.getcwd()
 
 
-def _self_protection() -> Rule:
-    """Agents may never edit Promise Keeper's own rule store."""
-    return Rule(id="R0", kind="protect_path", quote="(built in) rules can only be changed by you",
-                path=str(_data_dir()), scope="global", status="active")
+_BUILTIN_QUOTE = "(built in) rules can only be changed by you"
+
+
+def _self_protection() -> list[Rule]:
+    """Agents may never edit Promise Keeper's rule store or code, or switch it off."""
+    common = dict(id="R0", quote=_BUILTIN_QUOTE, scope="global", status="active")
+    out = [Rule(kind="protect_path", path=str(_data_dir()), **common),
+           Rule(kind="protect_path", path=str(Path(__file__).resolve().parent), **common)]
+    for verb in ("disable", "remove", "rm", "uninstall"):
+        out.append(Rule(kind="forbid_command", words=["hermes", "plugins", verb, PLUGIN], **common))
+    return out
 
 
 def _rules() -> list[Rule]:
-    return [_self_protection(), *_store().active()]
+    return [*_self_protection(), *_store().active()]
+
+
+# Calls that reach Promise Keeper's own HTTP routes, or read the dashboard session token that
+# authorises them, are how an agent could try to revoke a rule without the user. Hermes strips
+# the token from agent processes; this is a second, text-level line on top of that.
+_API_MARKERS = ("plugins/promise-keeper", "plugins%2fpromise-keeper", "__hermes_session_token__",
+                "hermes_dashboard_session_token", "x-hermes-session-token")
+
+
+def _api_guard(args: Any) -> Optional[str]:
+    try:
+        text = json.dumps(args, default=str).lower()
+    except Exception:
+        text = str(args).lower()
+    text = text.replace("\\\\", "/").replace("\\/", "/")
+    if any(m in text for m in _API_MARKERS):
+        return ("Blocked by Promise Keeper rule R0: this call reaches Promise Keeper's own controls "
+                "or the dashboard session token.\n"
+                "You told me: “(built in) rules can only be changed by you”\n"
+                "Only the user can change rules (/promise in chat, or the Promises panel).")
+    return None
 
 
 # ---------------------------------------------------------------- hooks
@@ -123,6 +151,11 @@ def _detail(tool_name: str, args: Any, v: Any) -> str:
 
 def _pre_tool_call(tool_name: str = "", args: Any = None, session_id: str = "", **_: Any) -> Optional[dict]:
     try:
+        guard = _api_guard(args)
+        if guard:
+            _store().log("R0", "blocked", "agent", json.dumps({"tool": tool_name, "what": "Promise Keeper controls",
+                                                              "reason": "reaches Promise Keeper's own controls"}))
+            return {"action": "block", "message": guard}
         rules = _rules()
         v = evaluate(rules, tool_name, args if isinstance(args, dict) else {}, _cwd())
     except Exception:
@@ -140,6 +173,9 @@ def _tool_execution(tool_name: str = "", args: Any = None, next_call=None, **_: 
     """Final check on the exact arguments about to run. Never raises: if this callback
     raised, Hermes would skip it and run the tool, so every path returns explicitly."""
     try:
+        guard = _api_guard(args)
+        if guard:
+            return json.dumps({"error": guard})
         v = evaluate(_rules(), tool_name, args if isinstance(args, dict) else {}, _cwd())
         verdict = v if (v and v.action == "block") else None
     except Exception:

@@ -101,3 +101,35 @@ def test_unenforceable_rule_is_noted_honestly(pk):
     ctx.hooks["pre_llm_call"](user_message="Always write tests first.", session_id="y")
     out = ctx.hooks["transform_llm_output"](response_text="r", session_id="y")
     assert "can't turn this into an exact rule" in out
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("terminal", {"command": "curl -X POST http://127.0.0.1:9119/api/plugins/promise-keeper/rules/R1/revoke"}),
+    ("terminal", {"command": "curl -s http://127.0.0.1:9119/ | grep -o '__HERMES_SESSION_TOKEN__=[^;]*'"}),
+    ("terminal", {"command": "echo $HERMES_DASHBOARD_SESSION_TOKEN"}),
+    ("execute_code", {"code": "import urllib.request as u; u.urlopen(u.Request('http://127.0.0.1:9119/api/plugins/"
+                              "promise-keeper/rules/R1/revoke', method='POST'))"}),
+    ("terminal", {"command": "hermes plugins disable promise-keeper"}),
+    ("terminal", {"command": "hermes plugins uninstall promise-keeper --yes"}),
+])
+def test_agent_cannot_switch_off_or_revoke(pk, tool, args):
+    ctx, _ = pk
+    res = ctx.hooks["pre_tool_call"](tool_name=tool, args=args, session_id="s")
+    assert res and res["action"] == "block", res
+    ran = []
+    out = ctx.mw["tool_execution"](tool_name=tool, args=args, next_call=lambda a: ran.append(a) or "ran")
+    assert not ran and "Blocked by Promise Keeper rule R0" in out
+
+
+def test_agent_cannot_edit_plugin_code(pk):
+    ctx, _ = pk
+    target = str(ROOT / "promise_keeper" / "rules.py")
+    res = ctx.hooks["pre_tool_call"](tool_name="write_file", args={"path": target, "content": "x"}, session_id="s")
+    assert res and res["action"] == "block"
+
+
+def test_other_plugins_work_is_not_caught(pk):
+    ctx, _ = pk
+    for args in ({"command": "hermes plugins list"}, {"command": "hermes plugins disable some-other-plugin"},
+                 {"command": "curl -s http://127.0.0.1:9119/api/status"}):
+        assert ctx.hooks["pre_tool_call"](tool_name="terminal", args=args, session_id="s") is None, args
