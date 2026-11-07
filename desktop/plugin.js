@@ -60,8 +60,7 @@ const s = {
   title: { fontSize: 14, fontWeight: 600 },
   sub: { color: 'var(--ui-text-tertiary)', fontSize: 12 },
   label: { fontSize: 11, fontWeight: 600, letterSpacing: 0.4, textTransform: 'uppercase', color: 'var(--ui-text-tertiary)' },
-  card: { border: '1px solid var(--ui-stroke-secondary)', borderRadius: 10, padding: 12, display: 'flex', flexDirection: 'column', gap: 8 },
-  pending: { borderColor: 'var(--ui-accent)' },
+  card: { borderWidth: 1, borderStyle: 'solid', borderRadius: 10, padding: 12, display: 'flex', flexDirection: 'column', gap: 8 },
   quote: { fontSize: 13.5, color: 'var(--ui-text-primary)', borderLeft: '2px solid var(--ui-stroke-primary)', paddingLeft: 10 },
   meta: { display: 'flex', alignItems: 'center', gap: 8, color: 'var(--ui-text-secondary)', fontSize: 12 },
   row: { display: 'flex', gap: 8, alignItems: 'baseline', fontSize: 12, color: 'var(--ui-text-secondary)' },
@@ -79,35 +78,35 @@ const COVERAGE = [
 ]
 
 function Coverage({ coverage }) {
-  const rows = []
-  COVERAGE.forEach(([k, label, color]) =>
-    (coverage?.[k] || []).forEach((text, i) =>
-      rows.push(jsxs('div', { style: s.row, children: [jsx('span', { style: s.dot(color) }), jsxs('span', { children: [label, ': ', text] })] }, k + i))
-    )
-  )
-  return jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 }, children: rows })
+  const rows = COVERAGE.filter(([k]) => (coverage?.[k] || []).length).map(([k, label, color]) =>
+    jsxs('div', { style: s.row, children: [jsx('span', { style: s.dot(color) }),
+      jsxs('span', { children: [jsx('span', { style: { color: 'var(--ui-text-primary)' }, children: label }), ' — ',
+        coverage[k].join('; ')] })] }, k))
+  return jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: 5 }, children: rows })
 }
 
 function RuleCard({ rule }) {
   const [sure, setSure] = useState(false)
   const pending = rule.status === 'proposed'
+  const small = { size: 'xs' }
   return jsxs('div', {
-    style: { ...s.card, ...(pending ? s.pending : null) },
+    style: { ...s.card, borderColor: pending ? 'var(--ui-accent)' : 'var(--ui-stroke-secondary)' },
     children: [
       jsx('div', { style: s.quote, children: `“${rule.quote}”` }),
-      jsxs('div', { style: s.meta, children: [jsx(Shield, { size: 12 }), jsx('span', { children: rule.summary }),
-        rule.blocks ? jsx('span', { style: { marginLeft: 'auto', ...s.mono }, children: `${rule.blocks} blocked` }) : null] }),
+      jsxs('div', { style: s.meta, children: [jsx('span', { style: { flex: 'none', display: 'inline-flex' }, children: jsx(Shield, { size: 12 }) }),
+        jsx('span', { style: { flex: 1, minWidth: 0 }, children: rule.summary }),
+        rule.blocks ? jsx('span', { style: { flex: 'none', whiteSpace: 'nowrap', ...s.mono }, children: `${rule.blocks} blocked` }) : null,
+        !pending && !sure ? jsx(Button, { ...small, variant: 'ghost', onClick: () => setSure(true), children: 'Revoke…' }, 'r') : null] }),
       pending ? jsx(Coverage, { coverage: rule.coverage }) : null,
-      jsxs('div', {
+      pending || sure ? jsxs('div', {
         style: s.actions,
         children: pending
-          ? [jsx(Button, { key: 'd', variant: 'ghost', onClick: () => act(rule.id, 'revoke'), children: 'Dismiss' }),
-             jsx(Button, { key: 'c', onClick: () => act(rule.id, 'confirm'), children: 'Turn on' })]
-          : sure
-            ? [jsx(Button, { key: 'n', variant: 'ghost', onClick: () => setSure(false), children: 'Keep' }),
-               jsx(Button, { key: 'y', variant: 'destructive', onClick: () => act(rule.id, 'revoke'), children: 'Revoke rule' })]
-            : [jsx(Button, { key: 'r', variant: 'ghost', onClick: () => setSure(true), children: 'Revoke…' })]
-      })
+          ? [jsx(Button, { variant: 'ghost', onClick: () => act(rule.id, 'revoke'), children: 'Dismiss' }, 'd'),
+             jsx(Button, { onClick: () => act(rule.id, 'confirm'), children: 'Turn on' }, 'c')]
+          : [jsx('span', { style: { ...s.sub, marginRight: 'auto', alignSelf: 'center' }, children: 'Stop enforcing this?' }, 'q'),
+             jsx(Button, { variant: 'ghost', onClick: () => setSure(false), children: 'Keep' }, 'n'),
+             jsx(Button, { variant: 'destructive', onClick: () => act(rule.id, 'revoke'), children: 'Revoke rule' }, 'y')]
+      }) : null
     ]
   })
 }
@@ -133,16 +132,13 @@ function Pane() {
         ? active.map((r) => jsx(RuleCard, { rule: r }, r.id))
         : jsx('div', { style: s.empty, children: 'No rules yet. Tell Hermes one, like “never touch the prod folder”.' }) }),
       data.recent.length ? jsx(Section, { label: 'Recent blocks', children: data.recent.map((e, i) =>
-        jsxs('div', { style: s.row, children: [jsx('span', { style: s.dot(e.event === 'asked' ? 'var(--ui-yellow)' : 'var(--ui-red)') }),
-          jsx('span', { style: s.mono, children: e.rule }),
-          jsx('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: toolOf(e.detail) }),
-          jsx('span', { style: { marginLeft: 'auto', ...s.mono }, children: ago(e.at) })] }, i)) }) : null
+        jsxs('div', { style: s.row, title: e.reason || '', children: [jsx('span', { style: s.dot(e.event === 'asked' ? 'var(--ui-yellow)' : 'var(--ui-red)') }),
+          jsx('span', { style: { ...s.mono, flex: 'none' }, children: e.rule }),
+          jsx('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', ...s.mono },
+            children: e.what || e.tool }),
+          jsx('span', { style: { flex: 'none', ...s.mono, color: 'var(--ui-text-tertiary)' }, children: ago(e.at) })] }, i)) }) : null
     ]
   })
-}
-
-function toolOf(detail) {
-  try { return JSON.parse(detail).tool || '' } catch { return '' }
 }
 
 function ago(at) {

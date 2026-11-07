@@ -1,0 +1,7 @@
+{
+  "name": "promise-keeper-desktop-check",
+  "private": true,
+  "type": "module",
+  "description": "Mounts desktop/plugin.js against the real dashboard backend and clicks through it.",
+  "dependencies": { "react": "18.3.1", "react-dom": "18.3.1", "jsdom": "24.1.3" }
+}

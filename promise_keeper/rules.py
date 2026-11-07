@@ -52,14 +52,14 @@ class Rule:
     def coverage(self) -> dict[str, list[str]]:
         if self.kind == "protect_path":
             return {
-                "enforced": ["write_file and patch (exact paths, multi-file patches, moves)"],
-                "best_effort": ["terminal commands (bash, PowerShell and cmd) that write, move or delete it, "
-                                "including through cd, globs, variables, nested shells, scripts and Makefiles"],
-                "conservative": ["code that writes files and mentions this path, builds file names at run time, "
-                                 "or runs inside it is blocked" if self.strict_opaque
+                "enforced": ["file edits and patches, by exact path"],
+                "best_effort": ["terminal commands in bash, PowerShell or cmd, through cd, globs, "
+                                "variables, nested shells, scripts and Makefiles"],
+                "conservative": ["code that can write files and names this path, builds names at run time, "
+                                 "or runs inside it" if self.strict_opaque
                                  else "code (python -c, execute_code) is NOT checked"],
-                "not_covered": ["other plugins' tools that write files without a path argument",
-                                "a symlink swapped while a background command is running",
+                "not_covered": ["other plugins' tools that write without a path",
+                                "a symlink swapped mid-command",
                                 "changes made outside Hermes"],
             }
         if self.kind == "forbid_tool":

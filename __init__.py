@@ -111,6 +111,16 @@ def _transform_output(response_text: str = "", session_id: str = "", **_: Any) -
     return (response_text or "") + "\n".join(lines)
 
 
+def _detail(tool_name: str, args: Any, v: Any) -> str:
+    """What the history keeps about a block: the tool, a short 'what', and why.
+    Never the file contents an agent tried to write."""
+    a = args if isinstance(args, dict) else {}
+    what = a.get("command") or a.get("path") or (str(a.get("code", ""))[:80] if a.get("code") else "")
+    if not what and a.get("patch"):
+        what = next((ln[4:] for ln in str(a["patch"]).splitlines() if ln.startswith("*** ") and "File:" in ln), "patch")
+    return json.dumps({"tool": tool_name, "what": str(what)[:200], "reason": getattr(v, "reason", "")[:200]})
+
+
 def _pre_tool_call(tool_name: str = "", args: Any = None, session_id: str = "", **_: Any) -> Optional[dict]:
     try:
         rules = _rules()
@@ -120,8 +130,7 @@ def _pre_tool_call(tool_name: str = "", args: Any = None, session_id: str = "", 
         return {"action": "block", "message": "Promise Keeper could not check this call safely, so it was blocked."}
     if v is None:
         return None
-    _store().log(v.rule.id, "blocked" if v.action == "block" else "asked", "agent",
-                 json.dumps({"tool": tool_name, "args": args}, default=str)[:1500])
+    _store().log(v.rule.id, "blocked" if v.action == "block" else "asked", "agent", _detail(tool_name, args, v))
     if v.action == "block":
         return {"action": "block", "message": v.message()}
     return {"action": "approve", "message": v.message(), "rule_key": f"promise-keeper:{v.rule.id}"}
@@ -138,7 +147,7 @@ def _tool_execution(tool_name: str = "", args: Any = None, next_call=None, **_: 
         return json.dumps({"error": "Promise Keeper could not check this call safely, so it was blocked."})
     if verdict:
         try:
-            _store().log(verdict.rule.id, "blocked-final", "agent", json.dumps({"tool": tool_name}, default=str))
+            _store().log(verdict.rule.id, "blocked-final", "agent", _detail(tool_name, args, verdict))
         except Exception:
             pass
         return json.dumps({"error": verdict.message()})

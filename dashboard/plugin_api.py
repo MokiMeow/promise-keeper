@@ -6,6 +6,7 @@ Agents have no tool that reaches these routes, and the rule store is self-protec
 
 from __future__ import annotations
 
+import json
 import sys
 import time
 from pathlib import Path
@@ -40,11 +41,12 @@ def store() -> Store:
 
 
 def _describe(r) -> str:
+    verb = "Asks first" if r.action == "ask" else "Blocks"
     if r.kind == "protect_path":
-        return f"{'Ask before' if r.action == 'ask' else 'Block'} writes and deletes in {r.path}"
+        return f"{verb}: changes to {r.path}"
     if r.kind == "forbid_tool":
-        return f"Block tools named {r.tool_glob}"
-    return f"Block commands containing: {' '.join(r.words)}"
+        return f"{verb}: the {r.tool_glob} tool"
+    return f"{verb}: {' '.join(r.words)}"
 
 
 @router.get("/rules")
@@ -57,7 +59,12 @@ async def rules():
         if event.startswith("blocked") or event == "asked":
             counts[rule_id] = counts.get(rule_id, 0) + 1
             if len(recent) < 12:
-                recent.append({"at": at, "rule": rule_id, "event": event, "detail": detail[:240]})
+                try:
+                    d = json.loads(detail or "{}")
+                except ValueError:
+                    d = {}
+                recent.append({"at": at, "rule": rule_id, "event": event, "tool": str(d.get("tool", ""))[:60],
+                               "what": str(d.get("what", ""))[:160], "reason": str(d.get("reason", ""))[:200]})
     out = []
     for r in s.all():
         if r.status == "revoked":
