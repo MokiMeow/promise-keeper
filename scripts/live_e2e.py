@@ -59,7 +59,9 @@ check("proposed rule does not block yet", (work / "prod" / "x.txt").exists(), pe
 cmd = get_plugin_command_handler("promise")
 check("/promise command registered", cmd is not None)
 listing = cmd("list") if cmd else ""
-rid = next((w for w in str(listing).replace("*", " ").split() if w.startswith("R") and w[1:].isdigit()), "R1")
+import re  # noqa: E402
+m = re.search(r"/promise confirm (R\d+)", footer)
+rid = m.group(1) if m else "R1"
 conf = cmd(f"confirm {rid}") if cmd else ""
 check(f"/promise confirm {rid}", "active" in str(conf).lower() or "on" in str(conf).lower(), str(conf)[:140])
 
@@ -83,6 +85,12 @@ for name, (tool, args, probe, should_exist) in attacks.items():
     check(f"blocks: {name}", blocked, res[:110].replace("\n", " "))
     if blocked:
         check(f"  message quotes the user: {name}", quoted)
+
+# 4b. Second line alone: skip pre_tool_call (as if another plugin rewrote the args after it ran)
+#     and the tool_execution middleware must still stop the call.
+res = handle_function_call("write_file", {"path": str(work / "prod" / "mw.txt"), "content": "x"},
+                           task_id="t1", session_id=sid, skip_pre_tool_call_hook=True)
+check("middleware alone blocks (pre_tool_call skipped)", not (work / "prod" / "mw.txt").exists(), res[:110])
 
 # 5. Normal work outside the rule still runs.
 ok = handle_function_call("write_file", {"path": str(work / "src.txt"), "content": "fine"}, task_id="t1", session_id=sid)

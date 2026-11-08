@@ -6,7 +6,7 @@ You say *"never touch the prod folder"*. Twenty turns later, after a context com
 helpful refactor, the agent runs `rm -rf prod/uploads`. Memory and system prompts are suggestions the model can lose
 or talk itself out of. Promise Keeper turns what you said into a rule that's enforced outside the model.
 
-![The Promises panel](docs/panel.png)
+![The Promises panel in Hermes Desktop](docs/desktop-panel.png)
 
 ## How it works
 
