@@ -14,7 +14,7 @@ import stat as _stat
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
-from .effects import EXACT, OPAQUE, PARSED, CallEffects, effects_for, native, verb_of
+from .effects import EXACT, OPAQUE, PARSED, CallEffects, effects_for, native, python_reads_only, verb_of
 
 KINDS = ("protect_path", "forbid_tool", "forbid_command")
 ACTIONS = ("block", "ask")
@@ -103,6 +103,41 @@ def _strip_stream(p: str) -> str:
     return drive + rest.split(":", 1)[0] if ":" in rest else p
 
 
+def _strip_trailing(p: str) -> str:
+    """Windows drops trailing dots and spaces from every name: `prod.` and `prod ` are `prod`."""
+    if os.path.sep != "\\":
+        return p
+    drive, rest = os.path.splitdrive(p)
+    parts = re.split(r"([\\/]+)", rest)
+    for k, part in enumerate(parts):
+        if part and part not in (".", "..") and not re.fullmatch(r"[\\/]+", part):
+            parts[k] = part.rstrip(" .") or part
+    return drive + "".join(parts)
+
+
+def _long_path(p: str) -> str:
+    """Windows 8.3 short names (PROD~1) -> the long name, using the nearest folder that exists."""
+    if os.path.sep != "\\" or _real_os.name != "nt" or "~" not in p:
+        return p
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(32768)
+        probe, tail = p, []
+        while True:
+            if _real_os.path.exists(probe):
+                n = ctypes.windll.kernel32.GetLongPathNameW(probe, buf, 32768)
+                if not 0 < n < 32768:
+                    return p
+                return _real_os.path.join(buf.value, *reversed(tail)) if tail else buf.value
+            head, name = _real_os.path.split(probe)
+            if head == probe or not name:
+                return p
+            tail.append(name)
+            probe = head
+    except Exception:
+        return p
+
+
 def _norm(path: str, base: str, follow: bool = True) -> str:
     """Absolute, normalised path. Literal: no quote stripping, no $VAR expansion
     (the shell reader already did that where a shell would)."""
@@ -110,7 +145,7 @@ def _norm(path: str, base: str, follow: bool = True) -> str:
     p = _strip_stream(p)
     if not os.path.isabs(p):
         p = os.path.join(native(base) if base else os.getcwd(), p)
-    p = os.path.normpath(p)
+    p = os.path.normpath(_strip_trailing(p))
     if follow:
         try:
             p = os.path.realpath(p)
@@ -123,7 +158,7 @@ def _norm(path: str, base: str, follow: bool = True) -> str:
         except (OSError, ValueError):
             pass
         p = os.path.join(head, tail)
-    return os.path.normcase(os.path.normpath(p))
+    return os.path.normcase(os.path.normpath(_long_path(p)))
 
 
 def _inside(child: str, parent: str) -> bool:
@@ -288,10 +323,32 @@ def check(rule: Rule, call: CallEffects, cwd: str) -> Optional[Verdict]:
                                e.certainty)
         if rule.strict_opaque:
             for e in call.effects:
-                if e.kind != "opaque" or "writes" not in e.flags:
+                if e.kind != "opaque":
+                    continue
+                # Python is judged by its syntax tree, not by text patterns: a write mode held in a
+                # variable or an aliased open() has no telltale text, so any Python that names the
+                # protected path must be proven read-only.
+                python = e.source == "code:python"
+                if "writes" not in e.flags and not python:
                     continue
                 if _mentions(e.target, rule.path, target):
-                    return Verdict(rule, rule.action, f"code that can write files mentions {rule.path}", OPAQUE)
+                    ebase = _effect_base(cwd, e.base)
+
+                    def protected(text: str, writing: bool, ebase: str = ebase) -> bool:
+                        if _mentions(text, rule.path, target):
+                            return True
+                        try:
+                            q = _norm(text, ebase)
+                        except (OSError, ValueError):
+                            return True
+                        return _inside(q, target) or (writing and _inside(target, q))
+
+                    # Python that only reads the protected path and writes elsewhere is fine.
+                    if not (e.source == "code:python" and "spawns" not in e.flags
+                            and python_reads_only(e.target, protected)):
+                        return Verdict(rule, rule.action, f"code that can write files mentions {rule.path}", OPAQUE)
+                if "writes" not in e.flags:
+                    continue
                 if "dynamic" in e.flags:
                     return Verdict(rule, rule.action, "code that can write files builds names at run time, "
                                    f"so it can't be proven to stay out of {rule.path}", OPAQUE)

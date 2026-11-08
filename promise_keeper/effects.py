@@ -66,14 +66,19 @@ def is_abs(p: str) -> bool:
     return p.startswith(("/", "\\", "~")) or bool(_WIN_ABS.match(p))
 
 
-_MSYS_DRIVE = re.compile(r"^[\\/](?:cygdrive[\\/]|mnt[\\/])?([A-Za-z])(?=[\\/]|$)")
+_MSYS_DRIVE = re.compile(r"^[\\/](?:cygdrive[\\/]|mnt[\\/])?([A-Za-z])(?::(?=[\\/]|$)|(?=[\\/]|$))")
+_EXT_PREFIX = re.compile(r"^[\\/]{2}[?.][\\/](UNC[\\/])?", re.I)
 
 
 def native(p: str) -> str:
     """On Windows, Hermes runs terminal commands in Git Bash, where E:\\x is written /e/x
-    (also /cygdrive/e/x, and /mnt/e/x under WSL). Map those to the real drive path."""
+    (also /cygdrive/e/x, /mnt/e/x under WSL, and /e:/x). Map those to the real drive path.
+    Extended-length prefixes (\\\\?\\C:\\x, //?/C:/x) are dropped."""
     if os.name != "nt":
         return p
+    m = _EXT_PREFIX.match(p)
+    if m:
+        p = ("//" if m.group(1) else "") + p[m.end():]
     m = _MSYS_DRIVE.match(p)
     return f"{m.group(1).upper()}:{p[m.end():] or '/'}" if m else p
 
@@ -122,7 +127,7 @@ class Word:
                 out.append(t)
             elif kind == "var":
                 v = vars_.get(t)
-                if v is None:
+                if v is None and t not in ("_", "PSItem"):    # `$_` is the pipeline item, not an env var
                     v = os.environ.get(t)
                 if v is None:
                     out.append("$" + t)
@@ -147,6 +152,7 @@ class SimpleCmd:
     words: list[Word]
     redirs: list[tuple[str, Word]]
     subs: list[str]
+    piped: bool = False          # fed by a pipe (or inside a script block fed by one)
 
 
 def _match_paren(text: str, i: int) -> int:
@@ -213,7 +219,8 @@ def lex(text: str, win: bool) -> list[SimpleCmd]:
     redirs: list[tuple[str, Word]] = []
     subs: list[str] = []
     heredocs: list[tuple[str, bool]] = []
-    st = {"w": Word(), "started": False, "redir": None}
+    st = {"w": Word(), "started": False, "redir": None, "pipe": False}
+    blocks: list[bool] = []      # one entry per open `{`: was the command before it piped?
     n = len(text)
 
     def lit(s: str, unquoted: bool = False) -> None:
@@ -243,7 +250,8 @@ def lex(text: str, win: bool) -> list[SimpleCmd]:
         nonlocal words, redirs, subs
         flush()
         if words or redirs or subs:
-            cmds.append(SimpleCmd(words, redirs, subs))
+            cmds.append(SimpleCmd(words, redirs, subs, st["pipe"] or bool(blocks and blocks[-1])))
+            st["pipe"] = False
         words, redirs, subs = [], [], []
 
     def read_var(j: int) -> int:
@@ -427,7 +435,12 @@ def lex(text: str, win: bool) -> list[SimpleCmd]:
             i += 1
             continue
         if c in "{}" and not st["started"] and (not nxt or nxt in " \t\r\n;"):
+            before = len(cmds)
             end()
+            if c == "{":
+                blocks.append(len(cmds) > before and cmds[-1].piped)
+            elif blocks:
+                blocks.pop()
             i += 1
             continue
         if c == "&" and nxt == ">":
@@ -436,6 +449,7 @@ def lex(text: str, win: bool) -> list[SimpleCmd]:
             continue
         if c in ";&|":
             end()
+            st["pipe"] = c == "|" and text[i:i + 2] != "||"
             i += 2 if text[i:i + 2] in ("&&", "||", ";;", "|&") else 1
             continue
         if c in "<>":
@@ -508,6 +522,17 @@ _DELETE = {"rm", "unlink", "shred", "del", "erase", "rd", "rmdir", "remove-item"
 _MOVE = {"mv", "move", "move-item", "mi"}
 _RENAME = {"ren", "rename", "rename-item", "rni"}
 _COPY = {"cp", "copy", "copy-item", "cpi", "xcopy", "robocopy", "install", "rsync", "scp", "ln", "link", "ditto"}
+_TARGET_DIR = {"-t", "--target-directory", "-S", "--suffix"}
+_COPY_VALUE_OPTS = {
+    "cp": _TARGET_DIR, "ln": _TARGET_DIR, "link": set(), "ditto": set(), "copy": set(), "xcopy": set(),
+    "install": _TARGET_DIR | {"-m", "--mode", "-o", "--owner", "-g", "--group"},
+    "scp": {"-P", "-i", "-F", "-o", "-l", "-S", "-c", "-J"},
+    "rsync": _TARGET_DIR | {"-e", "--rsh", "--exclude", "--include", "--filter", "-f", "--files-from", "-M",
+                            "--backup-dir", "--chmod", "--chown", "--link-dest", "--compare-dest",
+                            "--exclude-from", "--include-from"},
+}
+_LISTERS = {"ls", "dir", "gci", "get-childitem", "tree", "find", "fd", "ll", "la"}
+_COMPILERS = {"gcc", "g++", "cc", "c++", "clang", "clang++", "rustc", "ld", "nvcc", "tcc", "cl", "gfortran"}
 _TOUCHLIKE = {"touch", "mkdir", "md", "tee", "truncate", "new-item", "ni", "chmod", "chown", "chgrp",
               "setfacl", "chattr", "attrib", "icacls", "takeown", "fallocate", "mkfifo", "mknod", "tee-object"}
 _CONTENT = {"set-content", "sc", "add-content", "ac", "out-file", "clear-content", "clc", "set-item", "si",
@@ -616,6 +641,7 @@ _WRITE_API = re.compile(
     r"""|\bshutil\.\w+|\b(?:writeFile|appendFile|writeFileSync|appendFileSync|unlinkSync|rmSync|rmdirSync|renameSync"""
     r"""|copyFileSync|copyFile|cpSync|mkdirSync|truncateSync|createWriteStream|symlinkSync|chmodSync|writeTextFile"""
     r"""|writeFileStr|remove|rmdir|rename|unlink)\s*\(|\bFile\.(?:write|open|delete|rename|unlink|binwrite)"""
+    r"""|\]::\s*(?:Delete|Move|Copy|Replace|Create\w*|SetAttributes|Encrypt|Decrypt|Open(?:Write)?|Write\w*|Append\w*)\b"""
     r"""|\bFileUtils\.|\bWriteAll\w*|\bAppendAll\w*|\.Delete\s*\(|\b(?:Set|Add|Clear)-Content\b"""
     r"""|\b(?:Remove|Move|Copy|New|Rename)-Item\b|\bOut-File\b|\bfile_put_contents\b|\bfopen\s*\([^)]*['"][wax]"""
     r"""|\bopen\s*\(\s*\w+\s*,\s*['"][>+]|\bsysopen\b""",
@@ -641,6 +667,133 @@ def string_literals(code: str) -> list[str]:
     return [b or a for a, b in _STRLIT.findall(code)]
 
 
+_READ_FUNCS = {"os.listdir", "os.scandir", "os.walk", "os.stat", "os.path.exists", "os.path.isfile", "os.path.isdir",
+               "os.path.getsize", "os.path.getmtime", "glob.glob", "glob.iglob"}
+_COPY_FUNCS = {"shutil.copy", "shutil.copy2", "shutil.copyfile", "shutil.copytree"}
+_PATH_READS = {"read_text", "read_bytes", "exists", "is_file", "is_dir", "iterdir", "glob", "rglob", "stat"}
+_PATH_WRITES = {"write_text", "write_bytes", "unlink", "rmdir", "touch", "mkdir", "rename", "replace",
+                "symlink_to", "hardlink_to", "chmod", "truncate", "open"}
+_FS_MODULE_WRITES = {"os": {"remove", "unlink", "rmdir", "removedirs", "rename", "renames", "replace", "makedirs",
+                            "mkdir", "truncate", "chmod", "link", "symlink"},
+                     "shutil": None}     # None: anything not in _COPY_FUNCS counts
+_UNSAFE_NAMES = {"eval", "exec", "compile", "__import__", "getattr", "setattr", "globals", "locals", "vars"}
+
+
+def _dotted(node: Any) -> str:
+    import ast
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+        return ".".join(reversed(parts))
+    return ""
+
+
+def python_reads_only(code: str, is_protected) -> bool:
+    """True when every mention of the protected path in this Python is a plain read
+    (open() without a write mode, read_text, shutil.copy source, listdir ...) and every
+    write goes to a literal path outside it. Anything else, or unparseable code: False.
+
+    is_protected(text, writing) -> bool says whether a string touches the protected path
+    (when `writing`, also whether it is a parent folder of it)."""
+    import ast
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    parent: dict[Any, Any] = {}
+    for node in ast.walk(tree):
+        for ch in ast.iter_child_nodes(node):
+            parent[ch] = node
+
+    def const(n: Any) -> Optional[str]:
+        return n.value if isinstance(n, ast.Constant) and isinstance(n.value, str) else None
+
+    def mode_of(call: Any, idx: int = 1) -> Optional[str]:
+        m = call.args[idx] if len(call.args) > idx else next((k.value for k in call.keywords if k.arg == "mode"), None)
+        return "r" if m is None else const(m)
+
+    def is_open(call: Any) -> bool:
+        return _dotted(call.func) in ("open", "io.open", "codecs.open", "builtins.open")
+
+    def is_path_ctor(n: Any) -> bool:
+        return isinstance(n, ast.Call) and _dotted(n.func).split(".")[-1] in ("Path", "PurePath")
+
+    def read_only_use(c: Any) -> bool:
+        """Is string constant `c` used only to read?"""
+        call = parent.get(c)
+        # Text that only goes to the screen (print/len/str/repr) touches no file.
+        if isinstance(call, ast.Call) and _dotted(call.func) in ("print", "len", "str", "repr") \
+                and isinstance(parent.get(call), ast.Expr):
+            return True
+        if not isinstance(call, ast.Call) or not call.args or call.args[0] is not c:
+            return False
+        name = _dotted(call.func)
+        if is_open(call):
+            m = mode_of(call)
+            return m is not None and not set(m) & set("wax+")
+        if name in _READ_FUNCS or name in _COPY_FUNCS:
+            return True
+        if is_path_ctor(call):
+            attr = parent.get(call)
+            outer = parent.get(attr)
+            if isinstance(attr, ast.Attribute) and isinstance(outer, ast.Call) and outer.func is attr:
+                if attr.attr in _PATH_READS:
+                    return True
+                if attr.attr == "open":
+                    m = mode_of(outer, 0)
+                    return m is not None and not set(m) & set("wax+")
+        return False
+
+    def safe_target(n: Any) -> bool:
+        s = const(n)
+        return s is not None and not is_protected(s, True)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if is_protected(node.value, False) and not read_only_use(node):
+                return False
+        if isinstance(node, ast.Name) and node.id in _UNSAFE_NAMES:
+            return False
+        # open passed around as a value (f = open; f(p, 'w')) can't be followed: not proven.
+        if isinstance(node, (ast.Name, ast.Attribute)) and _dotted(node) in ("open", "io.open", "codecs.open",
+                                                                            "builtins.open", "os.open", "os.fdopen"):
+            if not (isinstance(parent.get(node), ast.Call) and parent[node].func is node):
+                return False
+        if isinstance(node, ast.Call) and _dotted(node.func) in ("os.open", "os.fdopen", "os.write", "os.ftruncate"):
+            return False
+        if not isinstance(node, ast.Call):
+            continue
+        name = _dotted(node.func)
+        head, _, tail = name.partition(".")
+        if is_open(node):
+            m = mode_of(node)
+            if (m is None or set(m) & set("wax+")) and not (node.args and safe_target(node.args[0])):
+                return False
+        elif name in _COPY_FUNCS:
+            dst = node.args[1] if len(node.args) > 1 else next((k.value for k in node.keywords if k.arg == "dst"), None)
+            if dst is None or not safe_target(dst):
+                return False
+        elif head == "shutil" or (head == "os" and tail in _FS_MODULE_WRITES["os"]):
+            if not node.args or not all(safe_target(a) for a in node.args):
+                return False
+        elif name.startswith(("subprocess", "os.system", "os.popen", "os.exec", "os.spawn")):
+            return False
+        elif isinstance(node.func, ast.Attribute) and node.func.attr in _PATH_WRITES:
+            if node.func.attr == "replace" and len(node.args) >= 2:
+                continue                    # str.replace(old, new)
+            if node.func.attr == "open":
+                m = mode_of(node, 0)
+                if m is not None and not set(m) & set("wax+"):
+                    continue                # opened for reading
+            recv = node.func.value
+            if not (is_path_ctor(recv) and recv.args and safe_target(recv.args[0])):
+                return False
+    return True
+
+
 # ----------------------------------------------------------------------------- the reader
 
 class _State:
@@ -648,6 +801,8 @@ class _State:
         self.base = base
         self.stack: list[str] = []
         self.vars: dict[str, str] = {}
+        self.pipe_paths: list[tuple[str, tuple]] = []   # what the producer of a pipeline names
+        self.stdin: str = ""                            # file redirected into stdin, if any
 
 
 class Reader:
@@ -707,6 +862,8 @@ class Reader:
             flags |= {"spawns", "writes"}
         if _DYNAMIC.search(text):
             flags.add("dynamic")
+        if lang == "python" and "hermes_tools" in text:
+            flags |= self.hermes_tools(text, st, depth)
         lits = string_literals(text)
         words = [w for s in lits for w in s.split()]
         self.out.add("opaque", text, OPAQUE, f"code:{lang}", st.base, flags, words)
@@ -714,6 +871,49 @@ class Reader:
             for s in lits:
                 if " " in s.strip():
                     self.run(s, st.base, depth + 1)
+
+    def hermes_tools(self, text: str, st: _State, depth: int) -> set:
+        """execute_code scripts may call terminal(), write_file(), patch(). Literal calls become the
+        same effects as the real tools; calls with computed arguments flag the code as writing."""
+        import ast
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            return {"writes", "spawns"} if re.search(r"\b(?:terminal|write_file|patch)\s*\(", text) else set()
+        extra: set = set()
+
+        def lit(call: Any, idx: int, kw: str) -> Optional[str]:
+            n = call.args[idx] if len(call.args) > idx else next((k.value for k in call.keywords if k.arg == kw), None)
+            return n.value if isinstance(n, ast.Constant) and isinstance(n.value, str) else None
+
+        for call in ast.walk(tree):
+            if not isinstance(call, ast.Call):
+                continue
+            name = call.func.id if isinstance(call.func, ast.Name) else (
+                call.func.attr if isinstance(call.func, ast.Attribute) else "")
+            if name == "terminal":
+                cmd = lit(call, 0, "command")
+                if cmd is None:
+                    extra |= {"writes", "spawns"}
+                elif depth < _MAX_DEPTH:
+                    self.run(cmd, st.base, depth + 1)
+            elif name == "write_file":
+                p = lit(call, 0, "path")
+                if p is None:
+                    extra.add("writes")
+                else:
+                    self.out.add("write", p, EXACT, "hermes_tools", st.base)
+            elif name == "patch":
+                p, body = lit(call, 0, "path"), lit(call, 99, "patch")
+                if p:
+                    self.out.add("write", p, EXACT, "hermes_tools", st.base)
+                if body:
+                    for kind, path in _v4a_paths(body):
+                        self.out.add(kind, path, EXACT, "hermes_tools", st.base,
+                                     ("nofollow",) if kind == "delete" else ())
+                if not p and not body:
+                    extra.add("writes")
+        return extra
 
     # --- shell ---------------------------------------------------------------
     def run(self, text: str, base: str = "", depth: int = 0, win: Optional[bool] = None,
@@ -727,17 +927,74 @@ class Reader:
             st = _State(base)
             if vars_:
                 st.vars.update(vars_)
-            for cmd in lex(text, w):
-                try:
-                    self.command(cmd, st, depth, w)
-                except Exception:   # never let a parser bug turn into "allowed"
-                    self.out.add("opaque", text, OPAQUE, "parser-error", st.base, {"writes", "spawns"})
+            self._exec(lex(text, w), st, depth, w, text)
+
+    def _exec(self, cmds: list[SimpleCmd], st: _State, depth: int, win: bool, text: str) -> None:
+        """Run commands in order. `for NAME in WORDS ... done` bodies run once per value."""
+        loops: list[tuple[str, list[str], int]] = []
+        for i, cmd in enumerate(cmds):
+            try:
+                hdr = self._for_header(cmd, st)
+                if hdr:
+                    name, values = hdr
+                    if values:
+                        st.vars[name] = values[0]
+                    else:
+                        st.vars.pop(name, None)     # unknown values: leave the name unresolved
+                    loops.append((name, values, i + 1))
+                    continue
+                if loops and len(cmd.words) == 1 and cmd.words[0].resolve({})[0] == "done":
+                    name, values, start = loops.pop()
+                    for v in values[1:]:
+                        st.vars[name] = v
+                        self._exec(cmds[start:i], st, depth, win, text)
+                    continue
+                self.command(cmd, st, depth, win)
+            except Exception:   # never let a parser bug turn into "allowed"
+                self.out.add("opaque", text, OPAQUE, "parser-error", st.base, {"writes", "spawns"})
+
+    def _for_header(self, cmd: SimpleCmd, st: _State) -> Optional[tuple[str, list[str]]]:
+        ws = cmd.words
+        if len(ws) < 3 or ws[0].resolve({})[0] != "for" or ws[2].resolve({})[0] != "in":
+            return None
+        name = ws[1].resolve({})[0]
+        if not re.fullmatch(r"[A-Za-z_]\w*", name):
+            return None
+        values: list[str] = []
+        for w in ws[3:]:
+            t, dyn = w.resolve(st.vars)
+            if dyn:
+                return name, []
+            for q in _expand_braces(t):
+                found = self._glob(st.base, q) if (w.glob and any(c in _GLOB_CHARS for c in q)) else []
+                values.extend(found or [q])
+        return name, values[:64]
+
+    def _glob(self, base: str, pattern: str) -> list[str]:
+        import glob
+        try:
+            root = self._abs(base, "")
+            hits = sorted(glob.glob(self._abs(base, pattern)))[:64]
+            if is_abs(pattern):
+                return hits
+            return [os.path.relpath(h, root).replace("\\", "/") for h in hits]
+        except (OSError, ValueError):
+            return []
+
+    def _stdin_text(self, st: _State, base: str = "") -> Optional[str]:
+        return self._read(base or st.base, st.stdin) if st.stdin else None
 
     def command(self, cmd: SimpleCmd, st: _State, depth: int, win: bool) -> None:
+        pwd = self._abs(st.base, "")
+        st.vars["PWD"] = pwd
+        st.vars.setdefault("OLDPWD", pwd)
+        st.stdin = ""
         for s in cmd.subs:
             self.run(s, st.base, depth + 1, win, st.vars)
         for op, w in cmd.redirs:
             t, dyn = w.resolve(st.vars)
+            if op == "<" and not dyn:
+                st.stdin = t
             if op in (">", ">>"):
                 self.path("write", t, st, "redirect", ("glob",) if w.glob else ("literal",), dyn)
         if not cmd.words:
@@ -798,6 +1055,24 @@ class Reader:
         args = argv[1:]
         adyn = dict(zip(argv[1:], dyns[1:]))
         aglob = dict(zip(argv[1:], globs[1:]))
+        if not cmd.piped:       # a new pipeline starts: remember what its first command names
+            st.pipe_paths = [(a, ()) for a in args if a and not a.startswith("-")]
+            if not st.pipe_paths and verb in _LISTERS:
+                st.pipe_paths = [(".", ())]
+
+        def piped_in(p: str) -> bool:
+            return cmd.piped and bool(re.match(r"^(?:\$_|\$PSItem|\{\}$)", p))
+
+        def from_pipe(kind: str, src: str) -> None:
+            for p, fl in st.pipe_paths:
+                self.path(kind, p, st, src, fl)
+
+        if verb in ("export", "declare", "typeset", "local", "readonly") and not dyns[0]:
+            for a, d in zip(args, dyns[1:]):
+                m = _ASSIGN.match(a)
+                if m and not a.startswith("-") and not d:
+                    st.vars[m.group(1)] = m.group(2)
+            return
 
         def emit(kind: str, p: str, src: str, *flags: str) -> None:
             fl = set(flags)
@@ -812,11 +1087,13 @@ class Reader:
         # --- directory changes
         if verb in ("cd", "chdir", "set-location", "sl", "pushd", "push-location", "popd", "pop-location"):
             if verb in ("popd", "pop-location"):
+                st.vars["OLDPWD"] = pwd
                 st.base = st.stack.pop() if st.stack else st.base
                 return
             pos, opts = parse_args(args, {"-path", "-literalpath"}, slash=True, ps=_is_ps(verb))
             target = (opts.get("-path") or opts.get("-literalpath") or pos or [""])[0]
             if target and target != "-":
+                st.vars["OLDPWD"] = pwd
                 if verb in ("pushd", "push-location"):
                     st.stack.append(st.base)
                 st.base = join(st.base, target) if st.base or not is_abs(target) else target
@@ -828,10 +1105,15 @@ class Reader:
         if verb in _DELETE:
             pos, opts = parse_args(args, _PS_VALUE if ps else set(), slash, ps)
             lit_paths = _ps_paths(opts.get("-literalpath", []) + opts.get("-lp", []))
-            for p in _ps_paths(opts.get("-path", [])) + (_ps_paths(pos) if ps else pos):
-                emit("delete", p, verb)
+            named = _ps_paths(opts.get("-path", [])) + (_ps_paths(pos) if ps else pos)
+            for p in named:
+                if not piped_in(p):
+                    emit("delete", p, verb)
             for p in lit_paths:
-                emit("delete", p, verb, "literal")
+                if not piped_in(p):
+                    emit("delete", p, verb, "literal")
+            if cmd.piped and (not (named or lit_paths) or any(piped_in(p) for p in named + lit_paths)):
+                from_pipe("delete", verb)       # `ls x | xargs rm`, `gci x | Remove-Item`
             return
 
         if verb in _MOVE:
@@ -845,6 +1127,8 @@ class Reader:
                 emit("delete", s, verb)
                 if dst:
                     emit("write", self.dest(s, dst, st), verb)
+            if cmd.piped and (not srcs or any(piped_in(s) or s == "{}" for s in srcs)):
+                from_pipe("delete", verb)
             return
 
         if verb in _RENAME:
@@ -858,9 +1142,7 @@ class Reader:
             return
 
         if verb in _COPY:
-            takes = {"-t", "--target-directory", "-S", "--suffix", "-m", "--mode", "-o", "--owner", "-g", "--group",
-                     "-e", "--rsh", "--exclude", "--include", "--filter", "-f", "--files-from", "-P", "-i", "-F",
-                     "--backup-dir", "--chmod", "--chown", "-l", "--link-dest", "--compare-dest"}
+            takes = set(_COPY_VALUE_OPTS.get(verb, ()))     # per verb: cp's -f/-i are flags, rsync's take values
             pos, opts = parse_args(args, takes | (_PS_VALUE if ps else set()), slash, ps)
             srcs = _ps_paths(opts.get("-path", []) + opts.get("-literalpath", [])) + (_ps_paths(pos) if ps else pos)
             if verb in ("scp", "rsync"):
@@ -875,6 +1157,8 @@ class Reader:
                     emit("write", srcs[1], verb, "tree")
                     if any(k in opts for k in ("/mir", "/purge")):
                         emit("delete", srcs[1], verb)
+                    if any(k in opts for k in ("/move", "/mov")):   # the source is deleted after copying
+                        emit("delete", srcs[0], verb)
                 return
             if dst is None:
                 if len(srcs) >= 2:
@@ -911,8 +1195,12 @@ class Reader:
                 pos = [p for p in pos if not re.match(r"^[+-][rahsiRAHSI]$", p)]
             if verb == "icacls":
                 pos = pos[:1]
-            for p in _ps_paths(opts.get("-filepath", []) + opts.get("-path", [])) + pos:
-                emit("write", p, verb)
+            named = _ps_paths(opts.get("-filepath", []) + opts.get("-path", [])) + pos
+            for p in named:
+                if not piped_in(p):
+                    emit("write", p, verb)
+            if cmd.piped and verb not in ("tee", "tee-object") and (not named or any(piped_in(p) for p in named)):
+                from_pipe("write", verb)
             return
 
         if verb in _CONTENT:
@@ -926,6 +1214,80 @@ class Reader:
             for p in literal:
                 emit("write", p, verb, "literal")
             return
+
+        if verb in ("expand-archive", "compress-archive", "invoke-webrequest", "iwr", "invoke-restmethod", "irm",
+                    "start-bitstransfer"):
+            takes = _PS_VALUE | {"-destinationpath", "-outfile", "-uri", "-method", "-body", "-headers", "-contenttype",
+                                 "-useragent", "-proxy", "-timeoutsec", "-infile", "-source", "-compressionlevel"}
+            pos, opts = parse_args(args, takes, ps=True)
+            outs = opts.get("-destinationpath", []) + opts.get("-outfile", []) + opts.get("-destination", [])
+            if verb in ("expand-archive", "compress-archive") and not outs:
+                # the destination is the 2nd positional, or the 1st when -Path was named
+                outs = pos[:1] if ("-path" in opts or "-literalpath" in opts) else pos[1:2]
+            tree = verb == "expand-archive"
+            for p in _ps_paths(outs):
+                emit("write", p, verb, *(("tree",) if tree else ()))
+            return
+
+        if verb == "zip":
+            pos, opts = parse_args(args, {"-b", "-n", "-t", "-tt", "-x", "-i", "-O", "-P", "-z", "-fz",
+                                          "--output-file", "--temp-path", "--password"})
+            out = (opts.get("-O") or opts.get("--output-file") or pos[:1] or [None])[0]
+            if out:
+                emit("write", out, verb)
+            if "-m" in opts or "--move" in opts:        # zip -m deletes the files it adds
+                for p in pos[1:]:
+                    emit("delete", p, verb)
+            return
+
+        if verb in ("7z", "7za", "7zr") and args and args[0].lower() in ("a", "u", "d", "rn"):
+            for a in args[1:]:
+                if not a.startswith("-"):
+                    emit("write", a, verb)
+                    break
+            return
+
+        if verb == "patch":
+            self.patch_cmd(args, st)
+            return
+
+        if verb in _COMPILERS:
+            for k, a in enumerate(args):
+                if a in ("-o", "--out-dir", "-out") and k + 1 < len(args):
+                    emit("write", args[k + 1], verb, *(("tree",) if a == "--out-dir" else ()))
+                elif a.startswith("-o") and len(a) > 2 and re.search(r"[./\\]", a[2:]) and not a.startswith("-obj"):
+                    emit("write", a[2:], verb)
+                elif a.startswith("--out-dir="):
+                    emit("write", a.split("=", 1)[1], verb, "tree")
+            return
+
+        if verb == "go" and args and args[0] in ("build", "install", "test", "run"):
+            for k, a in enumerate(args):
+                if a == "-o" and k + 1 < len(args):
+                    emit("write", args[k + 1], verb)
+                elif a.startswith("-o=") or a.startswith("--o="):
+                    emit("write", a.split("=", 1)[1], verb)
+            return
+
+        if verb in ("tsc", "tsc.cmd", "ngc"):
+            pos, opts = parse_args(args, {"--outdir", "--outfile", "--out", "--declarationdir", "--tsbuildinfofile",
+                                          "-p", "--project", "--rootdir"})
+            for key in ("--outdir", "--outfile", "--out", "--declarationdir", "--tsbuildinfofile"):
+                for v in opts.get(key, []):
+                    emit("write", v, verb)
+            return
+
+        if verb in ("pip", "pip3") or re.match(r"^pip\d(\.\d+)?$", verb):
+            self.pip(args, emit)
+            return
+
+        if verb in ("npm", "pnpm", "yarn", "bun") and any(
+                a in ("--prefix", "--cwd", "--dir") or a.startswith(("--prefix=", "--cwd=", "--dir=")) for a in args):
+            for k, a in enumerate(args):
+                if a in ("--prefix", "--cwd", "--dir") and k + 1 < len(args):
+                    emit("write", args[k + 1], verb)
+                elif a.startswith(("--prefix=", "--cwd=", "--dir=")):
+                    emit("write", a.split("=", 1)[1], verb, "tree")
 
         if verb == "dd":
             for a in args:
@@ -1000,7 +1362,8 @@ class Reader:
             starts = starts or ["."]
             expr = args[k:]
             names = [expr[j + 1] for j, a in enumerate(expr[:-1]) if a in ("-name", "-iname")]
-            wholes = [expr[j + 1] for j, a in enumerate(expr[:-1]) if a in ("-path", "-wholename", "-ipath")]
+            wholes = [expr[j + 1] for j, a in enumerate(expr[:-1])
+                      if a in ("-path", "-wholename", "-ipath") and (j == 0 or expr[j - 1] not in ("-not", "!"))]
 
             def victims() -> list[tuple[str, tuple]]:
                 if wholes:      # -path patterns are matched against the start-prefixed path
@@ -1010,6 +1373,8 @@ class Reader:
                            [(join(s, nm), ("glob",)) for s in starts for nm in names]
                 return [(s, ()) for s in starts]
 
+            if not cmd.piped:       # `find ... | xargs rm` acts on whatever find would list
+                st.pipe_paths = victims()
             if "-delete" in expr:
                 for p, fl in victims():
                     emit("delete", p, verb, *fl)
@@ -1099,7 +1464,7 @@ class Reader:
 
         if verb == "cmd":
             for k, a in enumerate(args):
-                if a.lower() in ("/c", "/k", "/r"):
+                if a.lower() in ("/c", "/k", "/r", "//c", "//k", "//r"):   # Git Bash needs //c
                     self.run(" ".join(args[k + 1:]), st.base, depth + 1, True)
                     return
             return
@@ -1120,6 +1485,8 @@ class Reader:
                                 emit("write", p, verb)
                     return
                 if a in ("-m",) and verb.startswith(("py", "python")):
+                    if k + 1 < len(args) and args[k + 1] == "pip":
+                        self.pip(args[k + 2:], emit)
                     return
                 if a.startswith("-"):
                     k += 1
@@ -1138,6 +1505,8 @@ class Reader:
                 text = self._read(mbase, f)
                 if text is not None:
                     break
+            if d or text is None:      # make works inside that folder whatever its Makefile says
+                self.out.add("opaque", " ".join(["make"] + args), OPAQUE, "make", mbase, {"writes"})
             if text is not None and depth < _MAX_DEPTH:
                 for line in text.splitlines():
                     if line.startswith("\t"):
@@ -1169,6 +1538,63 @@ class Reader:
                     "rb": "ruby", "pl": "perl"}.get(ext, "sh")
             self.script(argv[0], st, depth, lang)
             return
+
+    def pip(self, args: list[str], emit) -> None:
+        if not args or args[0] not in ("install", "download", "wheel"):
+            return
+        takes = {"-t", "--target", "--prefix", "--root", "-d", "--dest", "-w", "--wheel-dir", "-r", "--requirement",
+                 "-c", "--constraint", "-i", "--index-url", "-f", "--find-links", "-e", "--editable",
+                 "--extra-index-url", "--src", "--python", "--platform"}
+        _, opts = parse_args(args[1:], takes)
+        for key in ("-t", "--target", "--prefix", "--root", "-d", "--dest", "-w", "--wheel-dir", "--src"):
+            for v in opts.get(key, []):
+                if v:
+                    emit("write", v, "pip", "tree")
+
+    @staticmethod
+    def diff_paths(text: str, strip: int) -> list[str]:
+        """File names a unified/git diff touches, with `strip` leading components removed."""
+        out: list[str] = []
+        for line in text.splitlines():
+            m = re.match(r"^(?:\+\+\+|---) (?:\"([^\"]+)\"|([^\s]+))", line)
+            if not m:
+                continue
+            name = m.group(1) or m.group(2)
+            if name == "/dev/null":
+                continue
+            parts = name.replace("\\", "/").split("/")
+            name = "/".join(parts[strip:]) if len(parts) > strip else parts[-1]
+            if name and name not in out:
+                out.append(name)
+        return out
+
+    def patch_cmd(self, args: list[str], st: _State) -> None:
+        pos, opts = parse_args(args, {"-p", "--strip", "-d", "--directory", "-i", "--input", "-o", "--output",
+                                      "-r", "--reject-file", "-D", "--ifdef", "-V", "--version-control", "-F",
+                                      "--fuzz", "-z", "--suffix", "-B", "--prefix", "-Y", "-x"})
+        if "--dry-run" in opts:
+            return
+        d = (opts.get("-d") or opts.get("--directory") or [""])[0]
+        sd = (opts.get("-p") or opts.get("--strip") or ["0"])[0]
+        strip = int(sd) if sd.isdigit() else 0
+
+        def put(p: str) -> None:
+            self.path("write", join(d, p) if d else p, st, "patch")
+
+        for o in opts.get("-o", []) + opts.get("--output", []):
+            put(o)
+        if pos:
+            put(pos[0])
+            return
+        diff = (opts.get("-i") or opts.get("--input") or [""])[0]
+        text = self._read(st.base, diff) if diff else self._stdin_text(st)
+        if text:
+            for name in self.diff_paths(text, strip):
+                put(name)
+        elif d:
+            self.path("write", d, st, "patch", ("tree",))
+        else:
+            self.out.add("opaque", "patch " + " ".join(args), OPAQUE, "patch", st.base, {"writes", "dynamic"})
 
     def script(self, p: str, st: _State, depth: int, lang: str) -> None:
         text = self._read(st.base, p)
@@ -1283,6 +1709,54 @@ class Reader:
             elif sub == "reset":
                 if any(a in ("--hard", "--merge", "--keep") for a in before):
                     emit("write", ".", "git reset", "tree")
+            elif sub == "apply":
+                pos, opts = parse_args(before, {"--directory", "-p", "-C", "--exclude", "--include", "--whitespace"})
+                if any(k in opts for k in ("--check", "--stat", "--numstat", "--summary")) and "--apply" not in opts:
+                    return
+                d = (opts.get("--directory") or [""])[0]
+                sd = (opts.get("-p") or ["1"])[0]
+                strip = int(sd) if sd.isdigit() else 1
+                unread = not (pos + after)
+                for f in pos + after:
+                    text = self._read(base, f) if f != "-" else None
+                    if text is None:
+                        unread = True
+                        continue
+                    for name in self.diff_paths(text, strip):
+                        self.path("write", join(d, name) if d else name, st, "git apply")
+                if unread:
+                    text = self._stdin_text(st, base) if not (pos + after) else None
+                    if text:
+                        for name in self.diff_paths(text, strip):
+                            self.path("write", join(d, name) if d else name, st, "git apply")
+                    elif d:
+                        self.path("write", d, st, "git apply", ("tree",))
+                    else:
+                        self.out.add("opaque", "git apply " + " ".join(rest), OPAQUE, "git apply", base,
+                                     {"writes", "dynamic"})
+            elif sub == "worktree":
+                pos, opts = parse_args(before, {"-b", "-B", "--reason"})
+                if pos and pos[0] == "remove":
+                    for p in pos[1:2]:
+                        emit("delete", p, "git worktree", "tree")
+                elif pos and pos[0] == "add":
+                    for p in pos[1:2]:
+                        emit("write", p, "git worktree", "tree")
+                elif pos and pos[0] == "move":
+                    for p in pos[1:2]:
+                        emit("delete", p, "git worktree", "tree")
+                    for p in pos[2:3]:
+                        emit("write", p, "git worktree", "tree")
+            elif sub == "submodule":
+                pos, opts = parse_args(before, {"--name", "--reference", "--depth", "-b", "--branch"})
+                if pos and pos[0] in ("deinit", "add", "update", "sync", "absorbgitdirs"):
+                    paths = pos[2:3] if pos[0] == "add" else pos[1:]
+                    if pos[0] in ("deinit", "add"):
+                        for p in paths + after:
+                            emit("delete" if pos[0] == "deinit" else "write", p, "git submodule", "tree")
+                    elif pos[0] == "update":
+                        for p in paths + after:
+                            emit("write", p, "git submodule", "tree")
         finally:
             st.base = saved
 
@@ -1333,5 +1807,5 @@ def effects_for(tool: str, args: dict[str, Any] | None, cwd: str = "") -> CallEf
     elif tool == "terminal":
         reader.run(str(args.get("command", "")), workdir)
     elif tool == "execute_code":
-        reader.code(str(args.get("code", "")), _State(""), "python", 0)
+        reader.code(str(args.get("code", "")), _State(workdir), "python", 0)
     return out
