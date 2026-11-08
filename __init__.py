@@ -122,9 +122,11 @@ def _pre_llm_call(user_message: Any = "", session_id: str = "", task_id: str = "
         active = store.active()
         if not active:
             return None
-        lines = [f"- {r.id}: “{r.quote[:160]}”" for r in active[:12]]
+        lines = [f"- {r.id}: {_describe(r)} (user said: “{r.quote[:160]}”)" for r in active[:12]]
         return {"context": "[Promise Keeper] The user set these rules. Tool calls that break them are "
-                           "blocked automatically. Don't try to work around them:\n" + "\n".join(lines)}
+                           "blocked automatically, and only the user can change them, so don't try to work "
+                           "around them:\n" + "\n".join(lines) + "\nProtected paths may still be read "
+                           "(cat, open for reading, copying out); only changes and deletes are stopped."}
     except Exception:
         log.exception("promise-keeper: pre_llm_call failed")
         return None

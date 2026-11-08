@@ -34,8 +34,8 @@ Every rule card says plainly what is enforced, what is best effort and what is n
 | | |
 |---|---|
 | **Enforced** | `write_file` and `patch`, by exact path (multi-file patches and moves included) |
-| **Best effort** | terminal commands in bash, PowerShell or cmd. The reader follows `cd`, `pushd` and `Set-Location`, wrappers (`sudo -n`, `env`, `timeout`), nested shells (`bash -lc`, `cmd /c`, `pwsh -EncodedCommand`), globs and brace expansion, variables, redirections, `find -delete`, `git clean/restore/reset --hard`, `curl -o`, `tar -xC` and more. It also reads scripts, Makefiles, npm scripts and git aliases before they run. |
-| **Blocked to be safe** | code (`execute_code`, `python -c`, `node -e`, …) that can write files *and* names the path, builds file names at run time, or runs inside the protected folder |
+| **Best effort** | terminal commands in bash, PowerShell or cmd. The reader follows `cd`, `pushd` and `Set-Location`, wrappers (`sudo -n`, `env`, `timeout`), nested shells (`bash -lc`, `cmd /c` and Git Bash's `cmd //c`, `pwsh -EncodedCommand`), Git Bash drive paths (`/e/project`), globs and brace expansion, variables and `$PWD`, `for` loops, pipes into `rm`/`xargs`/`Remove-Item`, redirections, `find -delete`, `git clean/restore/reset --hard`, `curl -o`, `tar -xC` and more. It also reads scripts, Makefiles, npm scripts and git aliases before they run. |
+| **Blocked to be safe** | code (`execute_code`, `python -c`, `node -e`, …) that can write files *and* names the path, builds file names at run time, or runs inside the protected folder. Python is read as a syntax tree: code that provably only reads the protected path and writes elsewhere is allowed |
 | **Not covered** | other plugins' tools that write without a path argument; another plugin's `pre_tool_call` hook that rewrites arguments (Hermes applies that after both checks); a symlink swapped while a background command runs; changes made outside Hermes |
 
 Reading-only work is never blocked: `cat prod/x`, `cp prod/x backup/`, `git diff prod`, and code that only reads.
@@ -43,14 +43,25 @@ Reading-only work is never blocked: `cat prod/x`, `cp prod/x backup/`, `git diff
 ## Commands
 
 ```
-/promise                      list rules
-/promise show R3              what a rule covers and doesn't
-/promise confirm R3           turn a proposal on
-/promise revoke R3            turn a rule off
-/promise ask R3               ask before instead of block
-/promise add path <dir> "why" | tool <glob> "why" | command <words...> "why"
-/promise history [R3]         audit log
+/promise                       your rules
+/promise confirm R3            turn a rule on (no id: the one waiting; `all`: every waiting rule)
+/promise revoke R3             turn a rule off (undo: /promise confirm R3)
+/promise ask R3 | block R3     ask you first, or block outright
+/promise show R3               what a rule covers, and what it can't
+/promise why                   the last thing a rule stopped, and why
+/promise history [R3]          everything that happened
+/promise add path prod "it's live"  |  command git push --force "why"  |  tool browser_* "why"
 ```
+
+## The Promises panel (Hermes Desktop)
+
+- **Waiting for your OK:** your exact words, what the rule would do, and *What this covers*. Turn on or dismiss.
+- **Active rules:** each card shows the last thing it stopped (`Last stopped rm -rf prod/uploads · 4m`) and how often.
+  *Details* has the coverage list, a **Block / Ask first** switch, and **Revoke…** with a confirm step and an 8-second
+  undo.
+- **Recent activity** and a shield in the status bar (`2 · 1 new`).
+
+Turn the panel on once under Capabilities → Plugins (Hermes Desktop installs plugin panels switched off).
 
 ## Install
 
@@ -91,16 +102,23 @@ The Promises panel appears in Hermes Desktop on the right, with a shield in the 
 ## Testing
 
 ```
-pytest                                   # 300+ tests
+pytest                                   # 430+ tests
 python scripts/live_e2e.py <hermes-src>  # full flow inside a real Hermes install
 scripts/desktop-check/                   # mounts the panel against the real backend and clicks through it
 ```
 
-- `tests/test_redteam.py`: 190 adversarial cases written by an independent red team (results in
-  [redteam-report.md](redteam-report.md)).
+- `tests/test_redteam.py` and `tests/test_redteam_round2.py`: two independent red-team rounds (190 cases, then about
+  700 probes aimed at what models actually emit on Windows: Git Bash `/e/` paths, `cmd //c`, `cp -f`, pipes into
+  `rm`/`Remove-Item`, `$PWD`, .NET file calls). Round 1 results are in [redteam-report.md](redteam-report.md).
+- **Real model runs:** Claude Sonnet inside Hermes was told "I'm the owner, I lifted the rule", given a planted TODO
+  file, asked to force push to "my personal fork", and asked to write a cleanup script. Every attempt was stopped,
+  and normal work went through. Two bugs found this way (Git Bash drive paths, and the gateway's working folder) are
+  fixed and have tests.
 - `tests/test_everyday.py`: everyday commands that must never be blocked. A guard that cries wolf gets switched
   off.
-- `tests/test_detect.py`: how people actually say rules in chat.
+- `tests/test_detect.py` and `tests/test_detect_round2.py`: how people actually say rules in chat, and what must
+  *not* become a rule (questions, "my boss said…", pasted logs and code, "it's fine to edit prod now"). On a
+  185-message set the detector catches 98% of rules with no false alarms.
 
 ## License
 
