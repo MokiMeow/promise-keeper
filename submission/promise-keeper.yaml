@@ -16,6 +16,14 @@ version: "0.1.0"
 requires_hermes: ">=0.23.0"
 docs_url: https://github.com/OWNER/promise-keeper#readme
 platforms: []
+image: https://raw.githubusercontent.com/OWNER/promise-keeper/SHA/docs/banner.png
+screenshots:
+  - https://raw.githubusercontent.com/OWNER/promise-keeper/SHA/docs/desktop-panel.png
+  - https://raw.githubusercontent.com/OWNER/promise-keeper/SHA/docs/desktop-revoke.png
+known_issues:
+  - "Terminal commands are read best effort: an opaque binary that writes files on its own can't be seen; code that names a protected path is blocked to be safe."
+  - "Not covered: other plugins' tools that write without a path argument, or a plugin's pre_tool_call hook that rewrites arguments after Promise Keeper's checks."
+  - "A process that obtains the dashboard session token is as trusted as the UI (a Hermes-wide limit, not specific to this plugin)."
 capabilities:
   provides_tools: []
   provides_hooks: [pre_llm_call, transform_llm_output, pre_tool_call]
