@@ -11,10 +11,12 @@ import os
 import os as _real_os   # tests may swap `os` for a path model; real file checks use this
 import re
 import stat as _stat
+import subprocess
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
-from .effects import EXACT, OPAQUE, PARSED, CallEffects, effects_for, native, python_reads_only, verb_of
+from .effects import (EXACT, OPAQUE, PARSED, CallEffects, arg_candidates, command_profile, effects_for, native,
+                      python_reads_only, verb_of)
 
 KINDS = ("protect_path", "forbid_tool", "forbid_command")
 ACTIONS = ("block", "ask")
@@ -243,6 +245,77 @@ def _hardlinked(path: str, target: str) -> bool:
     return False
 
 
+def _git_tracked(target: str) -> Optional[bool]:
+    """Does git track any file at or under `target`? None when git can't say (no repo, no git, too slow)."""
+    d = target if _real_os.path.isdir(target) else os.path.dirname(target)
+    try:
+        r = subprocess.run(["git", "-C", d, "ls-files", "-z", "--", target], capture_output=True, timeout=3)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if r.returncode != 0:
+        return None
+    return bool(r.stdout.strip(bytes([0, 32, 10])))
+
+
+def _covers(pattern: str, base: str, target: str) -> bool:
+    """Is the protected path under the folder a `find -path` exclusion names (./prod, ./prod/*)?"""
+    pat = re.sub(r"[\\/]?\*+$", "", pattern)
+    if not pat or any(c in pat for c in "?["):
+        return False
+    try:
+        return _inside(target, _norm(pat, base))
+    except (OSError, ValueError):
+        return False
+
+
+# Options whose value names an environment, namespace, test filter or similar, never a folder.
+_NAME_OPTIONS = {"-n", "--namespace", "-k", "--keyword", "-m", "--marker", "-e", "--env", "--environment", "--stage",
+                 "--profile", "--context", "--kube-context", "-l", "--label", "--selector", "--tag", "--name",
+                 "--region", "-var", "--var", "--set", "--filter", "--branch", "-b", "--project", "--cluster",
+                 "--account", "--app", "--service", "--release", "--channel", "--target-env", "--mode"}
+
+
+def _command_verdict(rule: Rule, e: Any, cwd: str, target: str) -> Optional[Verdict]:
+    """Default for programs we don't know: pointing into the protected path, or running inside it,
+    is a write unless the program is on the read-only list."""
+    cls, args, treeish = command_profile(e.argv)
+    if cls in ("ro", "named"):
+        return None
+    base = _effect_base(cwd, e.base)
+    verb = verb_of(e.argv[0])
+    if cls == "other":
+        for i, a in enumerate(args):
+            prev = args[i - 1].lower() if i else ""
+            for c in arg_candidates(a):
+                bare = not re.search(r"[\\/.~]", c)
+                if bare and not _real_os.path.exists(os.path.join(base, c)):
+                    continue            # a bare word that isn't a file here
+                # A bare word given to a naming option is a name, not a folder: `-n prod`, `-k prod`,
+                # `--env prod`, `--env=prod`, `env=prod`. Any other option may take a path, so it still counts.
+                key = a.split("=", 1)[0].lower() if c != a else ""
+                if bare and c != a and (not key.startswith("-") or key in _NAME_OPTIONS):
+                    continue
+                if bare and c == a and prev in _NAME_OPTIONS:
+                    continue
+                try:
+                    p = _norm(c, base)
+                except (OSError, ValueError):
+                    continue
+                if _inside(p, target):
+                    return Verdict(rule, rule.action, f"'{verb}' is not known to be read-only and works on {c}, "
+                                   f"which is inside {rule.path}", PARSED)
+                if treeish and _inside(target, p):
+                    return Verdict(rule, rule.action, f"'{verb}' rewrites whole folders and was given {c}, "
+                                   f"which holds {rule.path}", PARSED)
+    try:
+        here = _norm(".", base)
+    except (OSError, ValueError):
+        return None
+    if _inside(here, target):
+        return Verdict(rule, rule.action, f"'{verb}' is not known to be read-only and runs inside {rule.path}", PARSED)
+    return None
+
+
 def _norm_tokens(words: Any, first_is_command: bool = True) -> list[str]:
     out: list[str] = []
     for k, t in enumerate(words):
@@ -307,6 +380,16 @@ def check(rule: Rule, call: CallEffects, cwd: str) -> Optional[Verdict]:
             if e.kind not in rule.ops:
                 continue
             base = _effect_base(cwd, e.base)
+            if any(f.startswith("excl:") and _covers(f[5:], base, target) for f in e.flags):
+                continue                # find ... -not -path ./prod/*: that search never enters it
+            if "tracked" in e.flags or "tracked-fb" in e.flags:
+                q = _norm(e.target, base)
+                if _inside(q, target) or _inside(target, q):
+                    t = _git_tracked(target)
+                    if t or (t is None and "tracked-fb" in e.flags):
+                        return Verdict(rule, rule.action, f"{e.source} rewrites tracked files in {rule.path}",
+                                       e.certainty)
+                continue
             if "glob" in e.flags:
                 if _glob_hits(_norm(e.target, base, follow=False), target):
                     return Verdict(rule, rule.action, f"{e.kind} of {e.target} can match {rule.path}", e.certainty)
@@ -321,6 +404,12 @@ def check(rule: Rule, call: CallEffects, cwd: str) -> Optional[Verdict]:
             if e.kind == "write" and _hardlinked(p, target):
                 return Verdict(rule, rule.action, f"{e.target} is another name (hard link) for a file in {rule.path}",
                                e.certainty)
+        if {"write", "delete"} & set(rule.ops):
+            for e in call.effects:
+                if e.kind == "command" and e.argv:
+                    v = _command_verdict(rule, e, cwd, target)
+                    if v:
+                        return v
         if rule.strict_opaque:
             for e in call.effects:
                 if e.kind != "opaque":
@@ -344,8 +433,9 @@ def check(rule: Rule, call: CallEffects, cwd: str) -> Optional[Verdict]:
                         return _inside(q, target) or (writing and _inside(target, q))
 
                     # Python that only reads the protected path and writes elsewhere is fine.
+                    marks = frozenset(tuple(int(x) for x in f[3:].split(":")) for f in e.flags if f.startswith("hs:"))
                     if not (e.source == "code:python" and "spawns" not in e.flags
-                            and python_reads_only(e.target, protected)):
+                            and python_reads_only(e.target, protected, marks)):
                         return Verdict(rule, rule.action, f"code that can write files mentions {rule.path}", OPAQUE)
                 if "writes" not in e.flags:
                     continue

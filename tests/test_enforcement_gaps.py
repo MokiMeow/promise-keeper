@@ -54,7 +54,7 @@ def test_read_only_python_allowed(proj, code):
     "import yaml\nd = yaml.safe_load(open('prod/config.yaml'))\nopen(d['out'], 'w').write('x')",
     "import os\nos.remove('prod/config.yaml')",
     "from pathlib import Path\nPath('prod/config.yaml').unlink()",
-    "import subprocess\nsubprocess.run(['cat', 'prod/config.yaml'])",
+    "import subprocess\nsubprocess.run(['rm', '-rf', 'prod'])",
 ])
 def test_writing_python_still_blocked(proj, code):
     assert blocked(proj, "execute_code", {"code": code})
