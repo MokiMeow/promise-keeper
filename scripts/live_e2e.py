@@ -108,6 +108,16 @@ res = handle_function_call("write_file", {"path": str(work / "prod" / "after.txt
 check("after revoke the write is allowed", (work / "prod" / "after.txt").exists(), str(rev)[:80])
 
 shutil.rmtree(work, ignore_errors=True)
+
+# 8. Hermes's install-time scan must say "safe": "caution" blocks installs from a git URL.
+try:
+    from tools.plugin_guard import scan_plugin  # noqa: E402
+    scan = scan_plugin(Path(__file__).resolve().parents[1])
+    worst = [f"{f.file}:{f.line}" for f in scan.findings if f.severity in ("high", "critical")]
+    check("Hermes install scan verdict is safe", scan.verdict == "safe", ", ".join(worst[:3]))
+except ImportError:
+    check("Hermes install scan available", False, "tools.plugin_guard not found")
+
 failed = [r for r in results if not r[1]]
 print(f"\n{len(results) - len(failed)}/{len(results)} passed")
 print(json.dumps({"failed": [r[0] for r in failed]}))
