@@ -53,7 +53,7 @@ def test_full_flow(pk):
     assert tool(tool_name="write_file", args={"path": "prod/a", "content": ""}) is None
 
     # 2. the user confirms -> blocked at both layers, with their quote
-    assert "Active" in cmd("confirm R1")
+    assert "R1 is on" in cmd("confirm R1")
     d = tool(tool_name="write_file", args={"path": "prod/a", "content": ""})
     assert d["action"] == "block" and "Never touch the prod folder" in d["message"]
     ran = []
@@ -74,7 +74,7 @@ def test_full_flow(pk):
     assert d and d["action"] == "block"
 
     # 6. only the user revokes; then it's allowed again, and history shows everything
-    assert "Revoked" in cmd("revoke R1")
+    assert "R1 is off" in cmd("revoke R1")
     assert tool(tool_name="write_file", args={"path": "prod/a", "content": ""}) is None
     hist = cmd("history R1")
     assert "confirmed by user" in hist and "revoked by user" in hist and "blocked by agent" in hist
@@ -133,3 +133,16 @@ def test_other_plugins_work_is_not_caught(pk):
     for args in ({"command": "hermes plugins list"}, {"command": "hermes plugins disable some-other-plugin"},
                  {"command": "curl -s http://127.0.0.1:9119/api/status"}):
         assert ctx.hooks["pre_tool_call"](tool_name="terminal", args=args, session_id="s") is None, args
+
+
+def test_chat_commands_read_plainly(pk):
+    ctx, _ = pk
+    pre, post, cmd = ctx.hooks["pre_llm_call"], ctx.hooks["transform_llm_output"], ctx.cmds["promise"]
+    pre(user_message="Never touch the prod folder. Don't force push.", session_id="w")
+    footer = post(response_text="Ok.", session_id="w")
+    assert "isn't on until you turn it on" in footer and "/promise confirm all" in footer
+    assert "Several rules are waiting" in cmd("confirm")
+    assert cmd("confirm all").count("is on") == 2
+    assert "Undo: /promise confirm R1" in cmd("revoke R1")
+    assert "Nothing has been stopped yet" in cmd("why")
+    assert "Always stopped" in cmd("show R2") or "Usually stopped" in cmd("show R2")

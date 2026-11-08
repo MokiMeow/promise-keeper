@@ -88,9 +88,9 @@ class Verdict:
     certainty: str
 
     def message(self) -> str:
-        how = {EXACT: "", PARSED: " (detected in a shell command)", OPAQUE: " (inside code it can't inspect)"}
+        how = " (code it can't see inside, stopped to be safe)" if self.certainty == OPAQUE else ""
         verb = "Blocked" if self.action == "block" else "Needs your OK"
-        return (f"{verb} by Promise Keeper rule {self.rule.id}{how.get(self.certainty, '')}: {self.reason}\n"
+        return (f"{verb} by Promise Keeper rule {self.rule.id}{how}: {self.reason}\n"
                 f"You told me: “{self.rule.quote}”\n"
                 f"Only the user can change this rule (/promise revoke {self.rule.id}).")
 

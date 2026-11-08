@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -57,13 +58,6 @@ def _cwd(task_id: str = "") -> str:
         recorded = get_session_cwd(task_id or None)
         if recorded and os.path.isabs(recorded):
             return recorded
-    except Exception:
-        pass
-    try:
-        from tools.file_tools_paths import _authoritative_workspace_root  # type: ignore
-        root = _authoritative_workspace_root(task_id or "default")
-        if root:
-            return root
     except Exception:
         pass
     try:
@@ -137,26 +131,33 @@ def _pre_llm_call(user_message: Any = "", session_id: str = "", task_id: str = "
 
 
 def _describe(rule: Rule) -> str:
+    """What the rule does, in plain words: 'stop any change or delete in `prod`'."""
+    ask = rule.action == "ask"
     if rule.kind == "protect_path":
-        what = f"{'ask you before' if rule.action == 'ask' else 'block'} writes/deletes in `{rule.path}`"
-    elif rule.kind == "forbid_tool":
-        what = f"block tools named `{rule.tool_glob}`"
-    else:
-        what = f"block terminal commands containing `{' '.join(rule.words)}`"
-    return what
+        return f"{'ask you before any change in' if ask else 'stop any change or delete in'} `{rule.path}`"
+    if rule.kind == "forbid_tool":
+        return f"{'ask you before using' if ask else 'stop'} the `{rule.tool_glob}` tool"
+    return f"{'ask you before running' if ask else 'stop'} `{' '.join(rule.words)}`"
+
+
+_STATUS = {"active": "on", "proposed": "waiting for your OK", "revoked": "off"}
 
 
 def _transform_output(response_text: str = "", session_id: str = "", **_: Any) -> Optional[str]:
     found = _state["pending"].pop(session_id or "-", None)
     if not found:
         return None
-    lines = ["", "---", "**Promise Keeper** noticed:"]
+    rules = [p for p in found if p.rule]
+    head = ("**Promise Keeper** heard a rule. It isn't on until you turn it on:" if rules
+            else "**Promise Keeper** heard:")
+    lines = ["", "---", head]
     for p in found:
         if p.rule:
-            lines.append(f"- “{p.quote}” → would {_describe(p.rule)}. "
-                         f"Confirm: `/promise confirm {p.rule.id}` · details: `/promise show {p.rule.id}`")
+            lines.append(f"- “{p.quote}” → I'd {_describe(p.rule)}. Turn on: `/promise confirm {p.rule.id}`")
         else:
             lines.append(f"- “{p.quote}” → {p.note}")
+    if len(rules) > 1:
+        lines.append("Turn them all on: `/promise confirm all` · or use the Promises panel")
     return (response_text or "") + "\n".join(lines)
 
 
@@ -219,54 +220,110 @@ def _tool_execution(tool_name: str = "", args: Any = None, next_call=None, task_
 
 # ---------------------------------------------------------------- /promise command
 
-_HELP = ("/promise                      list rules\n"
-         "/promise show R3              what a rule covers and doesn't\n"
-         "/promise confirm R3           turn a proposal on\n"
-         "/promise revoke R3            turn a rule off\n"
-         "/promise add path <dir> \"why\" | tool <glob> \"why\" | command <words...> \"why\"\n"
-         "/promise ask R3               ask before instead of block\n"
-         "/promise history [R3]         audit log")
+_HELP = ("/promise                       your rules\n"
+         "/promise confirm R3            turn a rule on (no id: the one waiting; `all`: every waiting rule)\n"
+         "/promise revoke R3             turn a rule off (undo: /promise confirm R3)\n"
+         "/promise ask R3 | block R3     ask you first, or block outright\n"
+         "/promise show R3               what a rule covers, and what it can't\n"
+         "/promise why                   the last thing a rule stopped, and why\n"
+         "/promise history [R3]          everything that happened\n"
+         "/promise add path prod \"it's live\"            protect a folder or file\n"
+         "/promise add command git push --force \"why\"  forbid a command\n"
+         "/promise add tool browser_* \"why\"            forbid a tool")
+
+_COVERAGE_LABELS = (("enforced", "Always stopped"), ("best_effort", "Usually stopped"),
+                    ("conservative", "Stopped to be safe"), ("not_covered", "Not protected"))
+_ID_VERBS = ("show", "confirm", "revoke", "ask", "block")
 
 
 def _fmt_rule(r: Rule) -> str:
-    return f"{r.id} [{r.status}] {_describe(r)} — “{r.quote}”"
+    return f"{r.id} ({_STATUS.get(r.status, r.status)}): I {_describe(r)}. You said: “{r.quote}”"
+
+
+def _why(store: Store) -> str:
+    for at, rule_id, event, actor, detail in store.history(limit=200):
+        if not (event.startswith("blocked") or event == "asked"):
+            continue
+        try:
+            d = json.loads(detail or "{}")
+        except ValueError:
+            d = {}
+        rule = store.get(rule_id)
+        verb = "asked you about" if event == "asked" else "stopped"
+        when = time.strftime("%H:%M", time.localtime(at))
+        lines = [f"At {when}, {rule_id} {verb}: {d.get('what') or d.get('tool') or 'a tool call'}",
+                 f"Why: {d.get('reason') or 'it breaks the rule'}"]
+        if rule is not None:
+            lines.append(f"You said: “{rule.quote}”")
+        if rule_id != "R0":
+            lines.append(f"To allow it: /promise revoke {rule_id}, or /promise ask {rule_id} to be asked each time.")
+        return "\n".join(lines)
+    return "Nothing has been stopped yet."
 
 
 def _cmd(raw_args: str = "", **_: Any) -> str:
     store = _store()
     parts = (raw_args or "").strip().split(None, 1)
     sub = parts[0].lower() if parts else "list"
-    rest = parts[1] if len(parts) > 1 else ""
+    rest = parts[1].strip() if len(parts) > 1 else ""
     if sub in ("list", "ls"):
         rules = [r for r in store.all() if r.status != "revoked"]
-        return "\n".join(_fmt_rule(r) for r in rules) or "No rules yet. Tell me one, e.g. “never touch the prod folder”."
+        if not rules:
+            return "No rules yet. Say one in chat, like “never touch the prod folder”, then turn it on."
+        out = [_fmt_rule(r) for r in rules]
+        if any(r.status == "proposed" for r in rules):
+            out.append("Turn one on with /promise confirm <id>.")
+        return "\n".join(out)
     if sub == "help":
         return _HELP
-    rule = store.get(rest.split()[0]) if rest and sub in ("show", "confirm", "revoke", "ask", "block") else None
-    if sub in ("show", "confirm", "revoke", "ask", "block") and rule is None:
-        return f"No rule '{rest}'. Try /promise list."
+    if sub == "why":
+        return _why(store)
+    if sub == "confirm" and (not rest or rest.lower() == "all"):
+        waiting = [r for r in store.all() if r.status == "proposed"]
+        if not waiting:
+            return "Nothing is waiting. /promise lists your rules."
+        if not rest and len(waiting) > 1:
+            return "Several rules are waiting: " + ", ".join(r.id for r in waiting) + ". Use /promise confirm <id> or /promise confirm all."
+        for r in waiting:
+            r.status = "active"
+            store.save(r, "confirmed", "user")
+        return "\n".join(f"{r.id} is on. I'll {_describe(r)}." for r in waiting)
+    rule = store.get(rest.split()[0]) if rest and sub in _ID_VERBS else None
+    if sub in _ID_VERBS and rule is None:
+        return f"No rule '{rest}'. /promise lists your rules." if rest else f"Which rule? /promise {sub} R1"
     if sub == "show":
         cov = rule.coverage()
-        lines = [_fmt_rule(rule), f"scope: {rule.scope} {rule.root}"]
-        for k in ("enforced", "best_effort", "conservative", "not_covered"):
-            for item in cov[k]:
-                lines.append(f"  {k.replace('_', ' ')}: {item}")
+        lines = [_fmt_rule(rule)]
+        if rule.scope != "global" and rule.root:
+            lines.append(f"Applies to the project at {rule.root}")
+        for key, label in _COVERAGE_LABELS:
+            for item in cov[key]:
+                lines.append(f"  {label}: {item}")
         return "\n".join(lines)
     if sub == "confirm":
         rule.status = "active"
         store.save(rule, "confirmed", "user")
-        return f"Active: {_fmt_rule(rule)}"
+        return f"{rule.id} is on. I'll {_describe(rule)}."
     if sub == "revoke":
         rule.status = "revoked"
         store.save(rule, "revoked", "user")
-        return f"Revoked {rule.id}."
+        return f"{rule.id} is off. Undo: /promise confirm {rule.id}"
     if sub in ("ask", "block"):
         rule.action = sub
         store.save(rule, f"action={sub}", "user")
-        return _fmt_rule(rule)
+        return f"{rule.id}: I'll {_describe(rule)}."
     if sub == "history":
-        rows = store.history(rest.strip())
-        return "\n".join(f"{r[1]} {r[2]} by {r[3]} {r[4][:120]}" for r in rows) or "No history."
+        rows = store.history(rest)
+        out = []
+        for at, rule_id, event, actor, detail in rows:
+            try:
+                d = json.loads(detail) if detail.startswith("{") else {}
+            except ValueError:
+                d = {}
+            what = d.get("what") or detail
+            out.append(f"{time.strftime('%m-%d %H:%M', time.localtime(at))}  {rule_id}  {event} by {actor}"
+                       + (f": {what[:100]}" if what else ""))
+        return "\n".join(out) or "Nothing yet."
     if sub == "add":
         return _add(store, rest)
     return _HELP
@@ -292,7 +349,7 @@ def _add(store: Store, rest: str) -> str:
     else:
         return _HELP
     store.save(rule, "added", "user")
-    return f"Active: {_fmt_rule(rule)}"
+    return f"{rule.id} is on. I'll {_describe(rule)}."
 
 
 # ---------------------------------------------------------------- entry point
