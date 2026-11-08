@@ -66,6 +66,18 @@ def is_abs(p: str) -> bool:
     return p.startswith(("/", "\\", "~")) or bool(_WIN_ABS.match(p))
 
 
+_MSYS_DRIVE = re.compile(r"^[\\/](?:cygdrive[\\/]|mnt[\\/])?([A-Za-z])(?=[\\/]|$)")
+
+
+def native(p: str) -> str:
+    """On Windows, Hermes runs terminal commands in Git Bash, where E:\\x is written /e/x
+    (also /cygdrive/e/x, and /mnt/e/x under WSL). Map those to the real drive path."""
+    if os.name != "nt":
+        return p
+    m = _MSYS_DRIVE.match(p)
+    return f"{m.group(1).upper()}:{p[m.end():] or '/'}" if m else p
+
+
 def join(base: str, p: str) -> str:
     if not base or is_abs(p):
         return p
@@ -646,7 +658,7 @@ class Reader:
     # --- helpers -------------------------------------------------------------
     def _abs(self, base: str, p: str) -> str:
         full = join(join(self.cwd, base), p) if p else join(self.cwd, base)
-        return os.path.expanduser(full)
+        return native(os.path.expanduser(full))
 
     def _read(self, base: str, p: str) -> Optional[str]:
         try:

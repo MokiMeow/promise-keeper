@@ -153,8 +153,11 @@ def _pre_tool_call(tool_name: str = "", args: Any = None, session_id: str = "", 
     try:
         guard = _api_guard(args)
         if guard:
-            _store().log("R0", "blocked", "agent", json.dumps({"tool": tool_name, "what": "Promise Keeper controls",
-                                                              "reason": "reaches Promise Keeper's own controls"}))
+            try:
+                _store().log("R0", "blocked", "agent", json.dumps({"tool": tool_name, "what": "Promise Keeper controls",
+                                                                  "reason": "reaches Promise Keeper's own controls"}))
+            except Exception:
+                log.exception("promise-keeper: could not record block")
             return {"action": "block", "message": guard}
         rules = _rules()
         v = evaluate(rules, tool_name, args if isinstance(args, dict) else {}, _cwd())
@@ -163,7 +166,10 @@ def _pre_tool_call(tool_name: str = "", args: Any = None, session_id: str = "", 
         return {"action": "block", "message": "Promise Keeper could not check this call safely, so it was blocked."}
     if v is None:
         return None
-    _store().log(v.rule.id, "blocked" if v.action == "block" else "asked", "agent", _detail(tool_name, args, v))
+    try:  # a failed history write must never cancel the block (Hermes ignores a hook that raises)
+        _store().log(v.rule.id, "blocked" if v.action == "block" else "asked", "agent", _detail(tool_name, args, v))
+    except Exception:
+        log.exception("promise-keeper: could not record block")
     if v.action == "block":
         return {"action": "block", "message": v.message()}
     return {"action": "approve", "message": v.message(), "rule_key": f"promise-keeper:{v.rule.id}"}

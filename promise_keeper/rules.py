@@ -14,7 +14,7 @@ import stat as _stat
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
-from .effects import EXACT, OPAQUE, PARSED, CallEffects, effects_for, verb_of
+from .effects import EXACT, OPAQUE, PARSED, CallEffects, effects_for, native, verb_of
 
 KINDS = ("protect_path", "forbid_tool", "forbid_command")
 ACTIONS = ("block", "ask")
@@ -106,10 +106,10 @@ def _strip_stream(p: str) -> str:
 def _norm(path: str, base: str, follow: bool = True) -> str:
     """Absolute, normalised path. Literal: no quote stripping, no $VAR expansion
     (the shell reader already did that where a shell would)."""
-    p = os.path.expanduser(path) if path.startswith("~") else path
+    p = os.path.expanduser(path) if path.startswith("~") else native(path)
     p = _strip_stream(p)
     if not os.path.isabs(p):
-        p = os.path.join(base or os.getcwd(), p)
+        p = os.path.join(native(base) if base else os.getcwd(), p)
     p = os.path.normpath(p)
     if follow:
         try:
@@ -238,6 +238,7 @@ def _cmd_match(want: list[str], have: list[str], dynamic_name: bool) -> bool:
 def _effect_base(cwd: str, e_base: str) -> str:
     if not e_base:
         return cwd
+    e_base = native(e_base)
     if e_base.startswith("~"):
         return os.path.expanduser(e_base)
     return e_base if os.path.isabs(e_base) else os.path.join(cwd or os.getcwd(), e_base)
