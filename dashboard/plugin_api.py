@@ -53,27 +53,43 @@ def _describe(r) -> str:
 async def rules():
     s = store()
     counts: dict[str, int] = {}
+    last: dict[str, dict] = {}
     day_ago = time.time() - 86400
     recent = []
-    for at, rule_id, event, actor, detail in s.history(limit=200):
-        if event.startswith("blocked") or event == "asked":
-            counts[rule_id] = counts.get(rule_id, 0) + 1
-            if len(recent) < 12:
-                try:
-                    d = json.loads(detail or "{}")
-                except ValueError:
-                    d = {}
-                recent.append({"at": at, "rule": rule_id, "event": event, "tool": str(d.get("tool", ""))[:60],
-                               "what": str(d.get("what", ""))[:160], "reason": str(d.get("reason", ""))[:200]})
+    blocked_today = 0
+    for at, rule_id, event, actor, detail in s.history(limit=500):
+        if not (event.startswith("blocked") or event == "asked"):
+            continue
+        counts[rule_id] = counts.get(rule_id, 0) + 1
+        blocked_today += at > day_ago
+        if len(recent) >= 12 and rule_id in last:
+            continue
+        try:
+            d = json.loads(detail or "{}")
+        except ValueError:
+            d = {}
+        e = {"at": at, "rule": rule_id, "event": event, "tool": str(d.get("tool", ""))[:60],
+             "what": str(d.get("what", ""))[:160], "reason": str(d.get("reason", ""))[:200]}
+        last.setdefault(rule_id, e)
+        if len(recent) < 12:
+            recent.append(e)
     out = []
     for r in s.all():
         if r.status == "revoked":
             continue
         d = r.to_dict()
-        d.update(summary=_describe(r), coverage=r.coverage(), blocks=counts.get(r.id, 0))
+        d.update(summary=_describe(r), target=_target(r), coverage=r.coverage(),
+                 blocks=counts.get(r.id, 0), last=last.get(r.id))
         out.append(d)
-    blocked_today = sum(1 for e in recent if e["at"] > day_ago)
     return {"rules": out, "recent": recent, "blocked_today": blocked_today}
+
+
+def _target(r) -> str:
+    if r.kind == "protect_path":
+        return r.path
+    if r.kind == "forbid_tool":
+        return r.tool_glob
+    return " ".join(r.words)
 
 
 def _change(rule_id: str, status: str, event: str):
@@ -94,3 +110,16 @@ async def confirm(rule_id: str):
 @router.post("/rules/{rule_id}/revoke")
 async def revoke(rule_id: str):
     return _change(rule_id, "revoked", "revoked")
+
+
+@router.post("/rules/{rule_id}/mode/{mode}")
+async def mode(rule_id: str, mode: str):
+    if mode not in ("ask", "block"):
+        raise HTTPException(400, "mode is ask or block")
+    s = store()
+    r = s.get(rule_id)
+    if r is None or r.status == "revoked":
+        raise HTTPException(404, "no such rule")
+    r.action = mode
+    s.save(r, f"action={mode}", "user", "desktop")
+    return {"ok": True, "id": r.id, "action": r.action}
