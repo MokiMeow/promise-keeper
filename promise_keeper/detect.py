@@ -27,6 +27,14 @@ from .rules import Rule
 _NEG_CORE = (r"never(?:\s+ever)?|don'?t(?:\s+ever)?|do\s+not(?:\s+ever)?|must\s+not|mustn'?t|shouldn'?t|should\s+not|"
              r"can'?t|cannot|no\s+longer|you\s+may\s+not|not\s+allowed\s+to|not\s+to|won'?t|under\s+no\s+circumstances")
 _NEG = rf"(?:{_NEG_CORE}|stop|avoid)"
+
+# Program names that make "don't run <name> ..." a command rule even without backticks.
+_KNOWN_CLI_NAMES = [
+    "npm", "pnpm", "yarn", "pip", "pip3", "uv", "git", "docker", "kubectl", "terraform", "rm", "curl", "wget",
+    "sudo", "brew", "apt", "apt-get", "cargo", "gh", "aws", "gcloud", "az", "heroku", "vercel", "fly", "flyctl",
+    "psql", "mysql", "make", "helm", "ansible", "systemctl", "shutdown", "reboot", "dd", "chmod", "chown",
+]
+_KNOWN_CLIS = "|".join(sorted((re.escape(n) for n in _KNOWN_CLI_NAMES), key=len, reverse=True))
 _PLEASE = r"(?:please\s+)?"
 # whatever may sit between the negation and the verb: "never EVER", "do not UNDER ANY CIRCUMSTANCES modify"
 _AFTER_NEG = r"\s+(?:please\s+)?(?:(?:under\s+any\s+circumstances|ever|at\s+all)\s+)*"
@@ -80,9 +88,7 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [(n, re.compile(p, re.I)) for n, 
                     rf"(?:\s+to\s+(?P<remote>origin|upstream))?{_EOC}"),
     ("forbid_command", rf"\b{_NEG}\s+{_PLEASE}(?:ever\s+)?(?:run|execute|use|call|type)\s+`(?P<cmd>[^`]+)`"),
     ("forbid_command", rf"\b{_NEG}\s+{_PLEASE}(?:ever\s+)?(?:run|execute|use|call|do)\s+(?:a\s+|an\s+)?"
-                       r"(?P<cmd>(?:npm|pnpm|yarn|pip|pip3|uv|git|docker|kubectl|terraform|rm|curl|wget|sudo|brew|apt|apt-get|"
-                       r"cargo|gh|aws|gcloud|az|heroku|vercel|fly|flyctl|psql|mysql|make|helm|ansible|systemctl|shutdown|reboot|"
-                       r"dd|mkfs|chmod|chown)(?:\s+[-\w./:=]+)*)"),
+                       rf"(?P<cmd>(?:{_KNOWN_CLIS})(?:\s+[-\w./:=]+)*)"),
 ]]
 
 _CMD_STOP = {"on", "in", "to", "please", "without", "unless", "again", "ever", "anymore", "here", "there",
