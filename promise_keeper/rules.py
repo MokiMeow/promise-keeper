@@ -244,8 +244,23 @@ def _effect_base(cwd: str, e_base: str) -> str:
     return e_base if os.path.isabs(e_base) else os.path.join(cwd or os.getcwd(), e_base)
 
 
+def _call_dirs(call: CallEffects, cwd: str) -> list[str]:
+    """Every folder this call works in: its workdir and each `cd` inside a command."""
+    dirs = [_effect_base(cwd, call.cwd)] if call.cwd else []
+    dirs += [_effect_base(cwd, e.base) for e in call.effects if e.base]
+    return dirs
+
+
+def _applies(rule: Rule, call: CallEffects, cwd: str) -> bool:
+    # A project rule applies when the agent's cwd, or any folder the call itself works in,
+    # is inside the project. (Under a gateway the process cwd is not the agent's folder.)
+    if _in_scope(rule, cwd):
+        return True
+    return rule.status == "active" and any(_in_scope(rule, d) for d in _call_dirs(call, cwd))
+
+
 def check(rule: Rule, call: CallEffects, cwd: str) -> Optional[Verdict]:
-    if not _in_scope(rule, cwd):
+    if not _applies(rule, call, cwd):
         return None
     if rule.kind == "forbid_tool":
         if fnmatch.fnmatch(call.tool, rule.tool_glob):

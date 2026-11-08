@@ -36,3 +36,16 @@ def test_git_bash_elsewhere_is_allowed(tmp_path):
     rest = rest.replace("\\", "/").strip("/")
     c = f"cd '/{drive[0].lower()}/{rest}' && rm -rf build"
     assert evaluate([_rule(root)], "terminal", {"command": c}, root) is None
+
+
+def test_project_rule_follows_the_call_not_the_process_folder(tmp_path):
+    """Under the Hermes gateway the process folder is Hermes's own; the call's workdir decides."""
+    from promise_keeper.rules import Rule, evaluate
+    shop = tmp_path / "shop"
+    shop.mkdir()
+    r = Rule(id="R2", kind="forbid_command", words=["git", "push", "--force"], quote="never force push",
+             root=str(shop), scope="project", status="active")
+    elsewhere = str(tmp_path)
+    assert evaluate([r], "terminal", {"command": "git push --force origin main", "workdir": str(shop)}, elsewhere)
+    assert evaluate([r], "terminal", {"command": f"cd '{shop}' && git push -f origin main"}, elsewhere)
+    assert evaluate([r], "terminal", {"command": "git push --force origin main"}, elsewhere) is None

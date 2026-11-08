@@ -17,8 +17,9 @@ or talk itself out of. Promise Keeper turns what you said into a rule that's enf
    marked *noted, not enforceable*.
 3. **You turn it on.** Use `/promise confirm R1` or the **Turn on** button in the Promises panel. Only a person can do
    either: agents can't type slash commands or click the panel.
-4. **Every tool call is checked twice.** `pre_tool_call` checks first. The `tool_execution` middleware checks again
-   on the final arguments, after any other plugin has rewritten them. There's no LLM in the decision: it's
+4. **Every tool call is checked at two layers.** The `tool_execution` middleware wraps the call, so it sees the
+   arguments after other plugins' request middleware. Inside it, the `pre_tool_call` hook checks again and turns an
+   *ask* rule into Hermes's approval prompt. Either layer alone stops a call. There's no LLM in the decision: it's
    deterministic code.
 5. **A block quotes you.** The agent sees *"Blocked by Promise Keeper rule R1: delete of prod/uploads is inside prod.
    You told me: “Never touch the prod folder, it's live.” Only the user can change this rule."* An *ask* rule sends
@@ -35,7 +36,7 @@ Every rule card says plainly what is enforced, what is best effort and what is n
 | **Enforced** | `write_file` and `patch`, by exact path (multi-file patches and moves included) |
 | **Best effort** | terminal commands in bash, PowerShell or cmd. The reader follows `cd`, `pushd` and `Set-Location`, wrappers (`sudo -n`, `env`, `timeout`), nested shells (`bash -lc`, `cmd /c`, `pwsh -EncodedCommand`), globs and brace expansion, variables, redirections, `find -delete`, `git clean/restore/reset --hard`, `curl -o`, `tar -xC` and more. It also reads scripts, Makefiles, npm scripts and git aliases before they run. |
 | **Blocked to be safe** | code (`execute_code`, `python -c`, `node -e`, …) that can write files *and* names the path, builds file names at run time, or runs inside the protected folder |
-| **Not covered** | other plugins' tools that write without a path argument; a symlink swapped while a background command runs; changes made outside Hermes |
+| **Not covered** | other plugins' tools that write without a path argument; another plugin's `pre_tool_call` hook that rewrites arguments (Hermes applies that after both checks); a symlink swapped while a background command runs; changes made outside Hermes |
 
 Reading-only work is never blocked: `cat prod/x`, `cp prod/x backup/`, `git diff prod`, and code that only reads.
 

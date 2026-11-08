@@ -3,8 +3,8 @@
 Wiring (public plugin APIs only):
 - pre_llm_call        spot rule-like instructions in the USER's message -> proposals; remind the model of active rules
 - transform_llm_output show new proposals under the reply so the user can confirm them
-- pre_tool_call       first check: block (or send to the approval prompt) with the user's quote
-- tool_execution mw   final check on the exact arguments that will run (catches other plugins' rewrites)
+- tool_execution mw   outer check: Hermes runs it first, on the arguments after request middleware
+- pre_tool_call       inner check: block, or send an "ask" rule to the approval prompt, with the user's quote
 - /promise            the only way to confirm, add or revoke rules (slash commands are typed by the user)
 """
 
@@ -49,7 +49,28 @@ def _store() -> Store:
         return _state["store"]
 
 
-def _cwd() -> str:
+def _cwd(task_id: str = "") -> str:
+    """The agent's working folder for this call. In the gateway / Desktop backend the
+    process cwd is Hermes's own folder, so ask Hermes for the session's folder first."""
+    try:
+        from tools.terminal_tool import get_session_cwd  # type: ignore
+        recorded = get_session_cwd(task_id or None)
+        if recorded and os.path.isabs(recorded):
+            return recorded
+    except Exception:
+        pass
+    try:
+        from tools.file_tools_paths import _authoritative_workspace_root  # type: ignore
+        root = _authoritative_workspace_root(task_id or "default")
+        if root:
+            return root
+    except Exception:
+        pass
+    try:
+        from agent.runtime_cwd import resolve_agent_cwd  # type: ignore
+        return str(resolve_agent_cwd())
+    except Exception:
+        pass
     return os.environ.get("TERMINAL_CWD") or os.getcwd()
 
 
@@ -93,12 +114,12 @@ def _api_guard(args: Any) -> Optional[str]:
 
 # ---------------------------------------------------------------- hooks
 
-def _pre_llm_call(user_message: Any = "", session_id: str = "", **_: Any) -> Optional[dict]:
+def _pre_llm_call(user_message: Any = "", session_id: str = "", task_id: str = "", **_: Any) -> Optional[dict]:
     try:
         text = user_message if isinstance(user_message, str) else ""
         store = _store()
         if text and not text.lstrip().startswith("/"):
-            found = propose(text, _cwd(), store.next_id)
+            found = propose(text, _cwd(task_id), store.next_id)
             for p in found:
                 if p.rule:
                     store.save(p.rule, "proposed", "detector", p.quote)
@@ -149,7 +170,7 @@ def _detail(tool_name: str, args: Any, v: Any) -> str:
     return json.dumps({"tool": tool_name, "what": str(what)[:200], "reason": getattr(v, "reason", "")[:200]})
 
 
-def _pre_tool_call(tool_name: str = "", args: Any = None, session_id: str = "", **_: Any) -> Optional[dict]:
+def _pre_tool_call(tool_name: str = "", args: Any = None, session_id: str = "", task_id: str = "", **_: Any) -> Optional[dict]:
     try:
         guard = _api_guard(args)
         if guard:
@@ -160,7 +181,7 @@ def _pre_tool_call(tool_name: str = "", args: Any = None, session_id: str = "", 
                 log.exception("promise-keeper: could not record block")
             return {"action": "block", "message": guard}
         rules = _rules()
-        v = evaluate(rules, tool_name, args if isinstance(args, dict) else {}, _cwd())
+        v = evaluate(rules, tool_name, args if isinstance(args, dict) else {}, _cwd(task_id))
     except Exception:
         log.exception("promise-keeper: check failed; blocking to stay safe")
         return {"action": "block", "message": "Promise Keeper could not check this call safely, so it was blocked."}
@@ -175,21 +196,21 @@ def _pre_tool_call(tool_name: str = "", args: Any = None, session_id: str = "", 
     return {"action": "approve", "message": v.message(), "rule_key": f"promise-keeper:{v.rule.id}"}
 
 
-def _tool_execution(tool_name: str = "", args: Any = None, next_call=None, **_: Any) -> Any:
+def _tool_execution(tool_name: str = "", args: Any = None, next_call=None, task_id: str = "", **_: Any) -> Any:
     """Final check on the exact arguments about to run. Never raises: if this callback
     raised, Hermes would skip it and run the tool, so every path returns explicitly."""
     try:
         guard = _api_guard(args)
         if guard:
             return json.dumps({"error": guard})
-        v = evaluate(_rules(), tool_name, args if isinstance(args, dict) else {}, _cwd())
+        v = evaluate(_rules(), tool_name, args if isinstance(args, dict) else {}, _cwd(task_id))
         verdict = v if (v and v.action == "block") else None
     except Exception:
         log.exception("promise-keeper: final check failed; blocking")
         return json.dumps({"error": "Promise Keeper could not check this call safely, so it was blocked."})
     if verdict:
         try:
-            _store().log(verdict.rule.id, "blocked-final", "agent", _detail(tool_name, args, verdict))
+            _store().log(verdict.rule.id, "blocked", "agent", _detail(tool_name, args, verdict))
         except Exception:
             pass
         return json.dumps({"error": verdict.message()})
