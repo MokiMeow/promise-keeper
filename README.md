@@ -66,7 +66,7 @@ Turn the panel on once under Capabilities → Plugins (Hermes Desktop installs p
 ## Install
 
 ```
-hermes plugins install <git url or catalog name>
+hermes plugins install https://github.com/MokiMeow/promise-keeper
 hermes plugins enable promise-keeper
 ```
 

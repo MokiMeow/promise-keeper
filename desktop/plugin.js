@@ -1,5 +1,5 @@
 /**
- * Promise Keeper — Desktop half.
+ * Promise Keeper: the Desktop half.
  *
  * A "Promises" pane: rules waiting for your OK (your exact words, what they'd enforce,
  * and an honest coverage list), active rules with the last thing each one stopped, and
@@ -101,7 +101,7 @@ function Coverage({ coverage }) {
   const rows = COVERAGE.filter(([k]) => (coverage?.[k] || []).length).map(([k, label, tone]) =>
     jsxs('div', { style: s.row, children: [
       jsx('span', { style: { flex: 'none', transform: 'translateY(-2px)' }, children: jsx(StatusDot, { tone }) }),
-      jsxs('span', { children: [jsx('span', { style: { color: 'var(--ui-text-primary)' }, children: label }), ' — ', coverage[k].join('; ')] })
+      jsxs('span', { children: [jsx('span', { style: { color: 'var(--ui-text-primary)' }, children: label }), ': ', coverage[k].join('; ')] })
     ] }, k))
   return jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: 5, paddingTop: 2 }, children: rows })
 }

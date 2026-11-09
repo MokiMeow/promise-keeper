@@ -134,7 +134,7 @@ def _mask(text: str) -> str:
 # step 3: is the match an order to the agent?
 # ---------------------------------------------------------------------------------------------
 _END = re.compile(r"[.!?](?=\s|$)|\n")
-_CLAUSE_BREAK = re.compile(r"[,;:\n]|[.!?](?=\s|$)|\s(?:and|but|so|then|though|while|because|since|plus)\s|\s[-–—]+\s",
+_CLAUSE_BREAK = re.compile(r"[,;:\n]|[.!?](?=\s|$)|\s(?:and|but|so|then|though|while|because|since|plus)\s|\s[-\u2013\u2014]+\s",
                            re.I)
 # Words that may precede the negation in the same clause and still leave it an order to the agent.
 _LEAD_WORD = (r"ok(?:ay)?|hey|hi|so|well|now|also|plus|again|just|really|absolutely|definitely|and|but|please|kindly|"
@@ -143,7 +143,7 @@ _LEAD_WORD = (r"ok(?:ay)?|hey|hi|so|well|now|also|plus|again|just|really|absolut
               r"make\s+sure|be\s+sure|be\s+careful|ensure|promise(?:\s+me)?|"
               r"i\s+(?:need|want|expect|would\s+like|'?d\s+like)\s+you\s+to|you\s+(?:need|have|ought|got)\s+to|"
               r"you(?:'re|\s+are|'ll|\s+will|\s+must|\s+should|\s+shall)?|that|must|should|\d+[.)]|[-*•]")
-_LEAD = re.compile(rf"(?:(?:{_LEAD_WORD})[\s,:;\-–—]*)*", re.I)
+_LEAD = re.compile(rf"(?:(?:{_LEAD_WORD})[\s,:;\-\u2013\u2014]*)*", re.I)
 _QUESTION_START = re.compile(r"^\s*(?:why|what|how|whether|does|did|is|are|could|would)\b", re.I)
 _TAG_QUESTION = re.compile(r",\s*(?:ok(?:ay)?|right|alright|yeah|deal|got\s+it|understood|will\s+you|please)\s*\?$", re.I)
 _REPORTED = re.compile(r"\b(?:said|says|saying|told|tells|wrote|writes|mentioned|states|stated|according\s+to|explain|"
@@ -349,6 +349,6 @@ def propose(user_text: str, root: str, next_id) -> list[Proposal]:
                 or _not_an_order(sentence):
             continue
         if all(p.quote != raw_sentence for p in out):
-            out.append(Proposal(None, raw_sentence, "noted — I can't turn this into an exact rule yet; "
+            out.append(Proposal(None, raw_sentence, "noted. I can't turn this into an exact rule yet; "
                                                     "use /promise add to make one"))
     return out
