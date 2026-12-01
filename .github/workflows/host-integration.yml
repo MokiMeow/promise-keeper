@@ -19,9 +19,11 @@ jobs:
     env:
       PYTHONUTF8: '1'
       NODE_OPTIONS: --max-old-space-size=3072
-      HERMES_HOME: ${{ runner.temp }}/promise-keeper-host
-      HERMES_RUNTIME_DIR: ${{ runner.temp }}/promise-keeper-tools
     steps:
+      - name: Set disposable runtime paths
+        run: |
+          echo "HERMES_HOME=$RUNNER_TEMP/promise-keeper-host" >> "$GITHUB_ENV"
+          echo "HERMES_RUNTIME_DIR=$RUNNER_TEMP/promise-keeper-tools" >> "$GITHUB_ENV"
       - name: Check out pinned current Hermes
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
