@@ -53,7 +53,8 @@ for (const strict of [false, true]) {
       await waitForChatReady(page, 120_000)
       const showSidebar = page.getByRole('button', { name: 'Show right sidebar', exact: true })
       if (await showSidebar.isVisible()) await showSidebar.click()
-      await page.getByRole('tab', { name: 'Promises', exact: true }).first().click({ timeout: 60_000 })
+      // A single-pane zone has no tab strip. Opening the sidebar reveals it.
+      await expect(page.getByText('Promises', { exact: true }).filter({ visible: true }).first()).toBeVisible()
       await expect(page.getByText('ask before changing migrations', { exact: false })).toBeVisible()
       await expect(page.getByText('Strict · read-only', { exact: true })).toHaveCount(strict ? 1 : 0)
       await page.getByRole('button', { name: 'What this covers', exact: true }).click()
