@@ -1,0 +1,87 @@
+name: Hermes integration and Electron
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: host-integration-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-and-electron:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: '1'
+      NODE_OPTIONS: --max-old-space-size=3072
+      HERMES_HOME: ${{ runner.temp }}/promise-keeper-host
+      HERMES_RUNTIME_DIR: ${{ runner.temp }}/promise-keeper-tools
+    steps:
+      - name: Check out pinned current Hermes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: NousResearch/hermes-agent
+          ref: 1f5788484afd6ba67619df575f23ef42eb7f881c
+          persist-credentials: false
+      - name: Check out this exact candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: candidate
+          persist-credentials: false
+      - name: Check out minimum supported Hermes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: NousResearch/hermes-agent
+          ref: 2bd378ed1b8d6bf2192cb26e0a55ff3091e6bd19
+          path: minimum
+          persist-credentials: false
+      - name: Install Electron system libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 xdg-utils libatspi2.0-0 libdrm2 libgbm1 libasound2t64
+      - name: Install pinned Hermes toolchain and runtime
+        id: pm
+        uses: ./.github/actions/setup-pm
+        with:
+          toolchain: all
+          extras: '["web"]'
+          cache: 'false'
+          cache-python: 'false'
+          cache-node: 'false'
+      - name: Verify real current dispatcher, approvals and HTTP admission
+        run: |
+          python candidate/scripts/live_e2e.py .
+          python candidate/scripts/live_regression.py .
+          python candidate/scripts/verify_host.py .
+      - name: Verify minimum supported dispatcher and approvals
+        run: |
+          python candidate/scripts/live_e2e.py minimum
+          python candidate/scripts/live_regression.py minimum
+      - name: Install locked desktop dependencies
+        run: pnpm install --frozen-lockfile --filter "{./apps/desktop}..." --filter "{./tests-js}..."
+      - name: Prepare locked Electron runtime and build real desktop
+        run: |
+          node scripts/build/electron-runtime.mjs --source .
+          pnpm --dir apps/desktop run build
+      - name: Test full Electron app with real SDK and backend
+        working-directory: apps/desktop
+        env:
+          PK_CANDIDATE_ROOT: ${{ github.workspace }}/candidate
+          PK_TEST_PYTHON: ${{ steps.pm.outputs.python-path }}
+        run: |
+          cp ../../candidate/scripts/desktop-check/promise-keeper.spec.ts e2e/promise-keeper.spec.ts
+          xvfb-run -a --server-args="-screen 0 1280x1024x24" pnpm exec playwright test e2e/promise-keeper.spec.ts --workers=1 --retries=0
+      - name: Upload Electron results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: electron-results
+          path: |
+            apps/desktop/playwright-report
+            apps/desktop/test-results
+          if-no-files-found: ignore

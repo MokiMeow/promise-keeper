@@ -1,0 +1,67 @@
+// Copied into the pinned Hermes desktop e2e directory by our CI workflow.
+// Uses the full Electron app, real SDK, runtime plugin loader and Python backend.
+import { execFileSync } from 'node:child_process'
+import * as fs from 'node:fs'
+import * as path from 'node:path'
+import { startMockServer } from '../../../tests-js/scripts/mock-server'
+import { writeMockProviderConfig } from '../../../tests-js/scripts/mock-provider-config'
+import { buildAppEnv, createSandbox, launchDesktop } from './fixtures'
+import { expect, test } from './test'
+
+const candidate = path.resolve(process.env.PK_CANDIDATE_ROOT!)
+const python = process.env.PK_TEST_PYTHON!
+const seed = path.join(candidate, 'scripts/desktop-check/seed_profile.py')
+
+for (const strict of [false, true]) {
+  test(`Promise Keeper real Electron controls (${strict ? 'strict' : 'standard'})`, async ({}, testInfo) => {
+    test.setTimeout(240_000)
+    const mock = await startMockServer()
+    const sandbox = createSandbox('promise-keeper')
+    const installed = path.join(sandbox.hermesHome, 'plugins/promise-keeper')
+    fs.mkdirSync(installed, { recursive: true })
+    for (const name of ['__init__.py', 'plugin.yaml', 'README.md', 'LICENSE', 'promise_keeper', 'dashboard', 'desktop']) {
+      fs.cpSync(path.join(candidate, name), path.join(installed, name), {
+        recursive: true, filter: source => !source.includes('__pycache__'),
+      })
+    }
+    fs.writeFileSync(path.join(sandbox.hermesHome, '.promise-keeper-test-profile'), sandbox.hermesHome)
+    execFileSync(python, [seed, sandbox.hermesHome, ...(strict ? ['--strict'] : [])])
+    writeMockProviderConfig(sandbox.hermesHome, mock.url, undefined, 'plugins:\n  enabled:\n    - promise-keeper\n')
+    const snapshot = () => JSON.parse(execFileSync(python, [seed, sandbox.hermesHome, '--show'], { encoding: 'utf8' }))
+    let app: Awaited<ReturnType<typeof launchDesktop>>['app'] | undefined
+    try {
+      const launched = await launchDesktop(buildAppEnv(sandbox, { OPENAI_API_KEY: 'test-only-local-mock' }))
+      app = launched.app
+      const page = launched.page
+      const errors: string[] = []
+      page.on('pageerror', error => errors.push(error.message))
+      await page.getByText('Promises', { exact: true }).first().click({ timeout: 120_000 })
+      await expect(page.getByText('ask before changing migrations', { exact: false })).toBeVisible()
+      await expect(page.getByText('Strict · read-only', { exact: true })).toHaveCount(strict ? 1 : 0)
+      await page.getByRole('button', { name: 'What this covers', exact: true }).click()
+      await expect(page.getByText('Not covered', { exact: true }).first()).toBeVisible()
+      await page.getByRole('button', { name: 'Turn on', exact: true }).click()
+      await expect.poll(() => snapshot().rules.find((r: { id: string }) => r.id === 'R3')?.status).toBe('active')
+      await page.getByRole('button', { name: 'Details', exact: true }).first().click()
+      await page.getByRole('button', { name: 'Ask first', exact: true }).click()
+      await expect.poll(() => snapshot().rules.find((r: { id: string }) => r.id === 'R1')?.action).toBe('ask')
+      await page.getByRole('button', { name: 'Block', exact: true }).click()
+      await expect.poll(() => snapshot().rules.find((r: { id: string }) => r.id === 'R1')?.action).toBe('block')
+      await page.getByRole('button', { name: 'Revoke…', exact: true }).first().click()
+      await page.getByRole('button', { name: 'Keep', exact: true }).click()
+      expect(snapshot().rules.find((r: { id: string }) => r.id === 'R1')?.status).toBe('active')
+      await page.getByRole('button', { name: 'Revoke…', exact: true }).first().click()
+      await page.getByRole('button', { name: 'Revoke rule', exact: true }).click()
+      await expect.poll(() => snapshot().rules.find((r: { id: string }) => r.id === 'R1')?.status).toBe('revoked')
+      await page.getByRole('button', { name: 'Undo', exact: true }).click()
+      await expect.poll(() => snapshot().rules.find((r: { id: string }) => r.id === 'R1')?.status).toBe('active')
+      expect(snapshot().mode).toBe(strict ? 'strict' : 'standard')
+      expect(errors).toEqual([])
+      await page.screenshot({ path: testInfo.outputPath('promise-keeper.png'), fullPage: true })
+    } finally {
+      await app?.close()
+      await mock.close()
+      sandbox.cleanup()
+    }
+  })
+}
