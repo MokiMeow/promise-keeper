@@ -19,11 +19,22 @@ def test_security_gate_requires_an_actual_report(tmp_path):
 
 
 @pytest.mark.parametrize("run,passed", [
-    ({"results": []}, True),
-    ({"results": [{"ruleId": "injected-real-finding"}]}, False),
-    ({"invocations": [{"executionSuccessful": False}], "results": []}, False),
+    ({}, False),
+    ({"tool": {"driver": {"name": "Other"}}, "results": [],
+      "invocations": [{"executionSuccessful": True}]}, False),
+    ({"results": [], "invocations": [{"executionSuccessful": True}]}, True),
+    ({"results": [{"ruleId": "injected-real-finding"}],
+      "invocations": [{"executionSuccessful": True}]}, False),
+    ({"results": [], "invocations": []}, False),
+    ({"results": [], "invocations": [{"executionSuccessful": False}]}, False),
+    ({"invocations": [{"executionSuccessful": True}]}, False),
+    ({"results": [], "invocations": [{"executionSuccessful": True,
+      "toolExecutionNotifications": [{"level": "error"}]}]}, False),
+    ({"results": [], "invocations": [{"executionSuccessful": True,
+      "toolConfigurationNotifications": [{"level": "error"}]}]}, False),
 ])
 def test_security_gate_rejects_findings_and_failed_analysis(tmp_path, run, passed):
+    run.setdefault("tool", {"driver": {"name": "CodeQL"}})
     (tmp_path / "python.sarif").write_text(json.dumps({"version": "2.1.0", "runs": [run]}), encoding="utf-8")
     if passed:
         gate.check(tmp_path)

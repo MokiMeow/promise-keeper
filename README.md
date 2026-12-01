@@ -134,7 +134,13 @@ Both live scripts create and enable a disposable profile before importing Hermes
 already-loaded host and check the database path before destructive probes. Test profiles are retained
 under the temporary directory for inspection.
 The isolated unit runner refuses to reuse an output directory and keeps Git and Hermes state local to it.
-CI is configured to run the unit suite on Linux and Windows with Python 3.12 and 3.14.
+CI runs the unit suite on Linux and Windows with Python 3.12 and 3.14. Separate jobs
+exercise pinned minimum/current Hermes dispatchers, real HTTP authentication, marketplace
+admission, and the full Electron app with its real SDK and Python backend. Electron tests
+use disposable profiles and a local mock model endpoint, with no retries or paid model calls.
+CodeQL runs extended cross-file analysis over production Python and JavaScript. Its receipt
+gate rejects absent, incomplete, failed or finding-bearing reports. None of these jobs publishes
+a release or changes the marketplace pin.
 
 - `tests/test_redteam*.py`: three independent red-team rounds (190 cases, then about 700 and about 1,300
   probes aimed at what models actually emit on Windows: Git Bash `/e/` paths, `cmd //c`, `cp -f`, pipes into

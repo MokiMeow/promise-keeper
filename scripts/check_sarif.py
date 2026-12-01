@@ -16,10 +16,17 @@ def check(directory):
             raise ValueError(f"Invalid or empty security report: {report.name}")
         for run in data["runs"]:
             runs += 1
-            for invocation in run.get("invocations", []):
-                if invocation.get("executionSuccessful") is False:
+            if run.get("tool", {}).get("driver", {}).get("name") != "CodeQL":
+                raise ValueError(f"Expected CodeQL analysis: {report.name}")
+            if not isinstance(run.get("results"), list) or not run.get("invocations"):
+                raise ValueError(f"Incomplete security analysis: {report.name}")
+            for invocation in run["invocations"]:
+                if invocation.get("executionSuccessful") is not True:
                     raise ValueError(f"Security analysis failed: {report.name}")
-            for result in run.get("results", []):
+                for category in ("toolExecutionNotifications", "toolConfigurationNotifications"):
+                    if any(n.get("level") == "error" for n in invocation.get(category, [])):
+                        raise ValueError(f"Security analysis has errors: {report.name}")
+            for result in run["results"]:
                 findings.append((report.name, result.get("ruleId"), result.get("locations", [])))
     if findings:
         print(json.dumps(findings, indent=2))

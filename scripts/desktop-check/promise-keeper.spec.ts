@@ -6,7 +6,7 @@ import * as path from 'node:path'
 import { startMockServer } from '../../../tests-js/scripts/mock-server'
 import { writeMockProviderConfig } from '../../../tests-js/scripts/mock-provider-config'
 import { buildAppEnv, createSandbox, launchDesktop } from './fixtures'
-import { expect, test } from './test'
+import { collectErrorBanners, expect, test } from './test'
 
 const candidate = path.resolve(process.env.PK_CANDIDATE_ROOT!)
 const python = process.env.PK_TEST_PYTHON!
@@ -16,25 +16,35 @@ for (const strict of [false, true]) {
   test(`Promise Keeper real Electron controls (${strict ? 'strict' : 'standard'})`, async ({}, testInfo) => {
     test.setTimeout(240_000)
     const mock = await startMockServer()
-    const sandbox = createSandbox('promise-keeper')
-    const installed = path.join(sandbox.hermesHome, 'plugins/promise-keeper')
-    fs.mkdirSync(installed, { recursive: true })
-    for (const name of ['__init__.py', 'plugin.yaml', 'README.md', 'LICENSE', 'promise_keeper', 'dashboard', 'desktop']) {
-      fs.cpSync(path.join(candidate, name), path.join(installed, name), {
-        recursive: true, filter: source => !source.includes('__pycache__'),
-      })
-    }
-    fs.writeFileSync(path.join(sandbox.hermesHome, '.promise-keeper-test-profile'), sandbox.hermesHome)
-    execFileSync(python, [seed, sandbox.hermesHome, ...(strict ? ['--strict'] : [])])
-    writeMockProviderConfig(sandbox.hermesHome, mock.url, undefined, 'plugins:\n  enabled:\n    - promise-keeper\n')
-    const snapshot = () => JSON.parse(execFileSync(python, [seed, sandbox.hermesHome, '--show'], { encoding: 'utf8' }))
+    let sandbox: ReturnType<typeof createSandbox> | undefined
     let app: Awaited<ReturnType<typeof launchDesktop>>['app'] | undefined
     try {
+      sandbox = createSandbox('promise-keeper')
+      const home = sandbox.hermesHome
+      const installed = path.join(home, 'plugins/promise-keeper')
+      fs.mkdirSync(installed, { recursive: true })
+      for (const name of ['__init__.py', 'plugin.yaml', 'README.md', 'LICENSE', 'promise_keeper', 'dashboard', 'desktop']) {
+        fs.cpSync(path.join(candidate, name), path.join(installed, name), {
+          recursive: true, filter: source => !source.includes('__pycache__'),
+        })
+      }
+      fs.writeFileSync(path.join(home, '.promise-keeper-test-profile'), home)
+      execFileSync(python, [seed, home, ...(strict ? ['--strict'] : [])])
+      writeMockProviderConfig(home, mock.url, undefined, 'plugins:\n  enabled:\n    - promise-keeper\n')
+      const snapshot = () => JSON.parse(execFileSync(python, [seed, home, '--show'], { encoding: 'utf8' }))
       const launched = await launchDesktop(buildAppEnv(sandbox, { OPENAI_API_KEY: 'test-only-local-mock' }))
       app = launched.app
       const page = launched.page
       const errors: string[] = []
       page.on('pageerror', error => errors.push(error.message))
+      await page.evaluate(() => { window.location.hash = '#/capabilities?tab=plugins' })
+      const search = page.getByPlaceholder(/search plugins/i).first()
+      await search.fill('promise', { timeout: 120_000 })
+      const enabled = page.getByRole('switch', { name: /^promise.?keeper$/i }).first()
+      await expect(enabled).toBeVisible({ timeout: 60_000 })
+      if (await enabled.getAttribute('aria-checked') !== 'true') await enabled.click()
+      await expect(enabled).toHaveAttribute('aria-checked', 'true')
+      await page.evaluate(() => { window.location.hash = '#/' })
       await page.getByText('Promises', { exact: true }).first().click({ timeout: 120_000 })
       await expect(page.getByText('ask before changing migrations', { exact: false })).toBeVisible()
       await expect(page.getByText('Strict · read-only', { exact: true })).toHaveCount(strict ? 1 : 0)
@@ -57,11 +67,18 @@ for (const strict of [false, true]) {
       await expect.poll(() => snapshot().rules.find((r: { id: string }) => r.id === 'R1')?.status).toBe('active')
       expect(snapshot().mode).toBe(strict ? 'strict' : 'standard')
       expect(errors).toEqual([])
+      expect(await collectErrorBanners(page)).toEqual([])
       await page.screenshot({ path: testInfo.outputPath('promise-keeper.png'), fullPage: true })
     } finally {
-      await app?.close()
-      await mock.close()
-      sandbox.cleanup()
+      try {
+        await app?.close()
+      } finally {
+        try {
+          await mock.close()
+        } finally {
+          sandbox?.cleanup()
+        }
+      }
     }
   })
 }
