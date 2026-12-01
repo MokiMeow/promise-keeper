@@ -53,7 +53,7 @@ for (const strict of [false, true]) {
       await waitForChatReady(page, 120_000)
       const showSidebar = page.getByRole('button', { name: 'Show right sidebar', exact: true })
       if (await showSidebar.isVisible()) await showSidebar.click()
-      const pane = page.locator('[data-pane-host="promise-keeper:pane"]')
+      const pane = page.getByRole('region', { name: 'Promises', exact: true })
       await expect(pane).toBeVisible()
       // A single-pane zone has no tab strip. Opening the sidebar reveals it.
       await expect(pane.getByText('Promises', { exact: true })).toBeVisible()

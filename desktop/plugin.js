@@ -215,6 +215,7 @@ function Pane() {
   const pending = data.rules.filter((r) => r.status === 'proposed')
   const active = data.rules.filter((r) => r.status === 'active')
   return jsxs('div', {
+    role: 'region', 'aria-label': 'Promises',
     style: s.pane,
     children: [
       jsxs('div', { style: s.head, children: [
