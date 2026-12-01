@@ -81,6 +81,8 @@ The Promises panel appears in Hermes Desktop on the right, with a shield in the 
   run: shell scripts, `Makefile`, `package.json` scripts, `.git/config` and `~/.gitconfig` (aliases only).
   Script and task-file reads are size-capped. Git configuration is streamed to find aliases and is not
   size-capped. Nothing from these reads is stored or sent anywhere.
+- **Local metadata subprocess:** checking Git-tracked paths may invoke `git ls-files` with
+  `core.fsmonitor=false`, a three-second timeout and no shell. No long-running background process is started.
 - **Self-protection (rule R0, always on):** agents can't edit the rule store or the plugin's code, run
   `hermes plugins disable|remove promise-keeper`, call Promise Keeper's HTTP routes, or read the dashboard session
   token.
