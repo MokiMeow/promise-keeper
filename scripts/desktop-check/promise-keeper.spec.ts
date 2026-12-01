@@ -5,6 +5,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { startMockServer } from '../../../tests-js/scripts/mock-server'
 import { writeMockProviderConfig } from '../../../tests-js/scripts/mock-provider-config'
+import { waitForChatReady } from '../../../tests-js/scripts/desktop-chat-smoke'
 import { buildAppEnv, createSandbox, launchDesktop } from './fixtures'
 import { collectErrorBanners, expect, test } from './test'
 
@@ -40,6 +41,7 @@ for (const strict of [false, true]) {
       const page = launched.page
       const errors: string[] = []
       page.on('pageerror', error => errors.push(error.message))
+      await waitForChatReady(page, 120_000)
       await page.evaluate(() => { window.location.hash = '#/capabilities?tab=plugins' })
       const search = page.getByPlaceholder(/search plugins/i).first()
       await search.fill('promise', { timeout: 120_000 })
@@ -48,7 +50,10 @@ for (const strict of [false, true]) {
       if (await enabled.getAttribute('aria-checked') !== 'true') await enabled.click()
       await expect(enabled).toHaveAttribute('aria-checked', 'true')
       await page.evaluate(() => { window.location.hash = '#/' })
-      await page.getByText('Promises', { exact: true }).first().click({ timeout: 120_000 })
+      await waitForChatReady(page, 120_000)
+      const showSidebar = page.getByRole('button', { name: 'Show right sidebar', exact: true })
+      if (await showSidebar.isVisible()) await showSidebar.click()
+      await page.getByText('Promises', { exact: true }).filter({ visible: true }).first().click({ timeout: 60_000 })
       await expect(page.getByText('ask before changing migrations', { exact: false })).toBeVisible()
       await expect(page.getByText('Strict · read-only', { exact: true })).toHaveCount(strict ? 1 : 0)
       await page.getByRole('button', { name: 'What this covers', exact: true }).click()
