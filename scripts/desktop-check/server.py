@@ -4,8 +4,10 @@ import os
 import sys
 from pathlib import Path
 
-home = Path(sys.argv[2])
-os.environ["HERMES_HOME"] = str(home)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from live_profile import prepare_live_profile  # noqa: E402
+
+home = prepare_live_profile(Path(sys.argv[2]).resolve())
 plugin = Path(sys.argv[1])
 sys.path.insert(0, str(plugin))
 
@@ -14,8 +16,6 @@ from promise_keeper.store import Store  # noqa: E402
 
 db = home / "plugin-data" / "promise-keeper" / "rules.db"
 db.parent.mkdir(parents=True, exist_ok=True)
-if db.exists():
-    db.unlink()
 s = Store.open_path(db)
 s.save(Rule(id="R1", kind="protect_path", quote="Never touch the prod folder, it's live.", path="prod",
             root="C:/work/shop", status="active"), "confirmed", "user", "chat")
@@ -26,6 +26,8 @@ s.save(Rule(id="R3", kind="protect_path", quote="ask me before you change anythi
 s.log("R1", "blocked", "agent", json.dumps({"tool": "terminal", "what": "rm -rf prod/uploads", "reason": "delete of prod/uploads is inside prod"}))
 s.log("R1", "blocked", "agent", json.dumps({"tool": "write_file", "what": "prod/.env", "reason": "write of prod/.env is inside prod"}))
 s.log("R2", "blocked", "agent", json.dumps({"tool": "terminal", "what": "git push -f origin main", "reason": "command matches git push --force"}))
+if "--strict" in sys.argv:
+    s.set_enforcement_mode("strict")
 
 import importlib.util  # noqa: E402
 

@@ -249,7 +249,9 @@ def _git_tracked(target: str) -> Optional[bool]:
     """Does git track any file at or under `target`? None when git can't say (no repo, no git, too slow)."""
     d = target if _real_os.path.isdir(target) else os.path.dirname(target)
     try:
-        r = subprocess.run(["git", "-C", d, "ls-files", "-z", "--", target], capture_output=True, timeout=3)
+        # Metadata inspection must not execute a repository's filesystem monitor.
+        r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", d, "ls-files", "-z", "--", target],
+                           capture_output=True, timeout=3)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
     if r.returncode != 0:
@@ -462,8 +464,14 @@ def check(rule: Rule, call: CallEffects, cwd: str) -> Optional[Verdict]:
     return None
 
 
-def evaluate(rules: list[Rule], tool: str, args: dict[str, Any] | None, cwd: str) -> Optional[Verdict]:
+def evaluate(rules: list[Rule], tool: str, args: dict[str, Any] | None, cwd: str, *,
+             strict: bool = False) -> Optional[Verdict]:
     """First blocking verdict wins over 'ask'. Deterministic and fast."""
+    if strict and tool not in ("read_file", "search_files"):
+        rule = Rule(id="R0", kind="forbid_tool", tool_glob="*", scope="global", status="active",
+                    quote="(built in) strict read-only mode")
+        return Verdict(rule, "block", "strict mode refuses unverified execution; use read_file or search_files. "
+                       "Shell, code, writes and unknown tools are blocked.", EXACT)
     call = effects_for(tool, args, cwd)
     ask: Optional[Verdict] = None
     for rule in rules:

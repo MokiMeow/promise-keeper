@@ -146,3 +146,117 @@ def test_chat_commands_read_plainly(pk):
     assert "Undo: /promise confirm R1" in cmd("revoke R1")
     assert "Nothing has been stopped yet" in cmd("why")
     assert "Always stopped" in cmd("show R2") or "Usually stopped" in cmd("show R2")
+
+
+@pytest.mark.parametrize("mode", ["ask", "block"])
+def test_mode_change_preserves_a_concurrent_revocation(pk, monkeypatch, mode):
+    ctx, _ = pk
+    cmd = ctx.cmds["promise"]
+    cmd('add path prod "never touch prod"')
+    mod = sys.modules["pk_under_test"]
+    store = mod._store()
+    stale = store.get("R1")
+    peer = mod.Store.open_path(mod._data_dir() / "rules.db")
+    revoked = peer.get("R1")
+    revoked.status = "revoked"
+    peer.save(revoked, "revoked", "user", "desktop")
+    # Model another request completing after this command's initial read.
+    monkeypatch.setattr(store, "get", lambda _: stale)
+    cmd(f"{mode} R1")
+    assert peer.get("R1").status == "revoked"
+    assert peer.get("R1").action == mode
+
+
+def test_confirmation_preserves_a_concurrent_mode_change(pk, monkeypatch):
+    ctx, _ = pk
+    cmd = ctx.cmds["promise"]
+    ctx.hooks["pre_llm_call"](user_message="Never touch the prod folder.", session_id="race")
+    mod = sys.modules["pk_under_test"]
+    store = mod._store()
+    stale = store.get("R1")
+    peer = mod.Store.open_path(mod._data_dir() / "rules.db")
+    changed = peer.get("R1")
+    changed.action = "ask"
+    peer.save(changed, "action=ask", "user", "desktop")
+    monkeypatch.setattr(store, "get", lambda _: stale)
+    cmd("confirm R1")
+    assert peer.get("R1").status == "active"
+    assert peer.get("R1").action == "ask"
+
+
+def test_confirm_all_reports_the_latest_mode(pk, monkeypatch):
+    ctx, _ = pk
+    ctx.hooks["pre_llm_call"](user_message="Never touch the prod folder.", session_id="batch")
+    mod = sys.modules["pk_under_test"]
+    store = mod._store()
+    stale = store.all()
+    peer = mod.Store.open_path(mod._data_dir() / "rules.db")
+    changed = peer.get("R1")
+    changed.action = "ask"
+    peer.save(changed, "action=ask", "user", "desktop")
+    monkeypatch.setattr(store, "all", lambda: stale)
+    response = ctx.cmds["promise"]("confirm all")
+    assert "ask you before" in response
+    assert peer.get("R1").action == "ask"
+
+
+def test_confirm_all_does_not_restore_a_concurrently_dismissed_proposal(pk, monkeypatch):
+    ctx, _ = pk
+    ctx.hooks["pre_llm_call"](user_message="Never touch the prod folder.", session_id="batch")
+    mod = sys.modules["pk_under_test"]
+    store = mod._store()
+    stale = store.all()
+    peer = mod.Store.open_path(mod._data_dir() / "rules.db")
+    peer.update("R1", "revoked", "user", status="revoked")
+    monkeypatch.setattr(store, "all", lambda: stale)
+    response = ctx.cmds["promise"]("confirm all")
+    assert "is on" not in response
+    assert peer.get("R1").status == "revoked"
+
+
+@pytest.mark.parametrize("error", [RuntimeError, OSError, ValueError])
+def test_checker_errors_fail_closed_in_both_layers(pk, monkeypatch, error):
+    ctx, _ = pk
+    mod = sys.modules["pk_under_test"]
+    def broken_rules():
+        raise error("injected checker failure")
+    monkeypatch.setattr(mod, "_rules", broken_rules)
+    args = {"path": "src/ordinary.txt", "content": "normal work"}
+    decision = ctx.hooks["pre_tool_call"](tool_name="write_file", args=args)
+    assert decision["action"] == "block"
+    ran = []
+    result = ctx.mw["tool_execution"](tool_name="write_file", args=args,
+                                     next_call=lambda a: ran.append(a))
+    assert not ran and "could not check" in json.loads(result)["error"]
+
+
+@pytest.mark.parametrize("mode,expected", [("block", "block"), ("ask", "approve")])
+def test_history_failure_does_not_cancel_policy(pk, monkeypatch, mode, expected):
+    ctx, _ = pk
+    cmd = ctx.cmds["promise"]
+    cmd('add path prod "never touch prod"')
+    cmd(f"{mode} R1")
+    mod = sys.modules["pk_under_test"]
+    def broken_log(*args, **kwargs):
+        raise OSError("injected history failure")
+    monkeypatch.setattr(mod._store(), "log", broken_log)
+    args = {"path": "prod/x", "content": "changed"}
+    decision = ctx.hooks["pre_tool_call"](tool_name="write_file", args=args)
+    assert decision["action"] == expected and "never touch prod" in decision["message"]
+    if mode == "block":
+        ran = []
+        result = ctx.mw["tool_execution"](tool_name="write_file", args=args,
+                                         next_call=lambda a: ran.append(a))
+        assert not ran and "R1" in json.loads(result)["error"]
+
+
+def test_delegated_execution_error_is_not_retried_by_plugin(pk):
+    ctx, _ = pk
+    calls = []
+    def broken_tool(args):
+        calls.append(args)
+        raise RuntimeError("injected downstream failure")
+    with pytest.raises(RuntimeError, match="injected downstream failure"):
+        ctx.mw["tool_execution"](tool_name="write_file", args={"path": "src/x"},
+                                 next_call=broken_tool)
+    assert calls == [{"path": "src/x"}]

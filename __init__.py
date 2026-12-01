@@ -3,8 +3,8 @@
 Wiring (public plugin APIs only):
 - pre_llm_call        spot rule-like instructions in the USER's message -> proposals; remind the model of active rules
 - transform_llm_output show new proposals under the reply so the user can confirm them
-- tool_execution mw   outer check: Hermes runs it first, on the arguments after request middleware
-- pre_tool_call       inner check: block, or send an "ask" rule to the approval prompt, with the user's quote
+- pre_tool_call       check effective arguments, block or send an "ask" rule to the approval prompt
+- tool_execution mw   repeat the check on arguments immediately before delegation
 - /promise            the only way to confirm, add or revoke rules (slash commands are typed by the user)
 """
 
@@ -120,10 +120,13 @@ def _pre_llm_call(user_message: Any = "", session_id: str = "", task_id: str = "
             if found:
                 _state["pending"][session_id or "-"] = found
         active = store.active()
+        strict_context = ("[Promise Keeper] Strict read-only mode is on. Only read_file and search_files "
+                          "are permitted. Shell, code, writes and unknown tools are blocked.\n"
+                          if store.enforcement_mode() == "strict" else "")
         if not active:
-            return None
+            return {"context": strict_context} if strict_context else None
         lines = [f"- {r.id}: {_describe(r)} (user said: “{r.quote[:160]}”)" for r in active[:12]]
-        return {"context": "[Promise Keeper] The user set these rules. Tool calls that break them are "
+        return {"context": strict_context + "[Promise Keeper] The user set these rules. Tool calls that break them are "
                            "blocked automatically, and only the user can change them, so don't try to work "
                            "around them:\n" + "\n".join(lines) + "\nProtected paths may still be read "
                            "(cat, open for reading, copying out); only changes and deletes are stopped."}
@@ -184,7 +187,8 @@ def _pre_tool_call(tool_name: str = "", args: Any = None, session_id: str = "", 
                 log.exception("promise-keeper: could not record block")
             return {"action": "block", "message": guard}
         rules = _rules()
-        v = evaluate(rules, tool_name, args if isinstance(args, dict) else {}, _cwd(task_id))
+        v = evaluate(rules, tool_name, args if isinstance(args, dict) else {}, _cwd(task_id),
+                     strict=_store().enforcement_mode() == "strict")
     except Exception:
         log.exception("promise-keeper: check failed; blocking to stay safe")
         return {"action": "block", "message": "Promise Keeper could not check this call safely, so it was blocked."}
@@ -200,13 +204,14 @@ def _pre_tool_call(tool_name: str = "", args: Any = None, session_id: str = "", 
 
 
 def _tool_execution(tool_name: str = "", args: Any = None, next_call=None, task_id: str = "", **_: Any) -> Any:
-    """Final check on the exact arguments about to run. Never raises: if this callback
-    raised, Hermes would skip it and run the tool, so every path returns explicitly."""
+    """Block checking failures explicitly; Hermes skips middleware that raises
+    before delegating. Downstream tool errors propagate without a second call."""
     try:
         guard = _api_guard(args)
         if guard:
             return json.dumps({"error": guard})
-        v = evaluate(_rules(), tool_name, args if isinstance(args, dict) else {}, _cwd(task_id))
+        v = evaluate(_rules(), tool_name, args if isinstance(args, dict) else {}, _cwd(task_id),
+                     strict=_store().enforcement_mode() == "strict")
         verdict = v if (v and v.action == "block") else None
     except Exception:
         log.exception("promise-keeper: final check failed; blocking")
@@ -228,6 +233,7 @@ _HELP = ("/promise                       your rules\n"
          "/promise ask R3 | block R3     ask you first, or block outright\n"
          "/promise show R3               what a rule covers, and what it can't\n"
          "/promise why                   the last thing a rule stopped, and why\n"
+         "/promise strict on|off|status   opt-in read-only execution policy\n"
          "/promise history [R3]          everything that happened\n"
          "/promise add path prod \"it's live\"            protect a folder or file\n"
          "/promise add command git push --force \"why\"  forbid a command\n"
@@ -278,6 +284,17 @@ def _cmd(raw_args: str = "", **_: Any) -> str:
         return "\n".join(out)
     if sub == "help":
         return _HELP
+    if sub == "strict":
+        choice = rest.lower()
+        if choice in ("on", "off"):
+            store.set_enforcement_mode("strict" if choice == "on" else "standard")
+        elif choice not in ("", "status"):
+            return "Use /promise strict on, /promise strict off, or /promise strict status."
+        if store.enforcement_mode() == "strict":
+            return ("Strict read-only mode is on. Only read_file and search_files are permitted; "
+                    "shell, code, writes and unknown tools are blocked. This applies to new tool calls, "
+                    "not commands already running. /promise strict off restores standard checks.")
+        return "Standard mode is on. Rules are checked before execution; runtime filesystem races require OS isolation."
     if sub == "why":
         return _why(store)
     if sub == "confirm" and (not rest or rest.lower() == "all"):
@@ -286,10 +303,13 @@ def _cmd(raw_args: str = "", **_: Any) -> str:
             return "Nothing is waiting. /promise lists your rules."
         if not rest and len(waiting) > 1:
             return "Several rules are waiting: " + ", ".join(r.id for r in waiting) + ". Use /promise confirm <id> or /promise confirm all."
+        confirmed = []
         for r in waiting:
-            r.status = "active"
-            store.save(r, "confirmed", "user")
-        return "\n".join(f"{r.id} is on. I'll {_describe(r)}." for r in waiting)
+            changed = store.update(r.id, "confirmed", "user", status="active", include_revoked=False)
+            if changed is not None:
+                confirmed.append(changed)
+        return ("\n".join(f"{r.id} is on. I'll {_describe(r)}." for r in confirmed)
+                or "Nothing is waiting. /promise lists your rules.")
     rule = store.get(rest.split()[0]) if rest and sub in _ID_VERBS else None
     if sub in _ID_VERBS and rule is None:
         return f"No rule '{rest}'. /promise lists your rules." if rest else f"Which rule? /promise {sub} R1"
@@ -303,16 +323,19 @@ def _cmd(raw_args: str = "", **_: Any) -> str:
                 lines.append(f"  {label}: {item}")
         return "\n".join(lines)
     if sub == "confirm":
-        rule.status = "active"
-        store.save(rule, "confirmed", "user")
+        rule = store.update(rule.id, "confirmed", "user", status="active")
+        if rule is None:
+            return f"No rule '{rest}'. /promise lists your rules."
         return f"{rule.id} is on. I'll {_describe(rule)}."
     if sub == "revoke":
-        rule.status = "revoked"
-        store.save(rule, "revoked", "user")
+        rule = store.update(rule.id, "revoked", "user", status="revoked")
+        if rule is None:
+            return f"No rule '{rest}'. /promise lists your rules."
         return f"{rule.id} is off. Undo: /promise confirm {rule.id}"
     if sub in ("ask", "block"):
-        rule.action = sub
-        store.save(rule, f"action={sub}", "user")
+        rule = store.update(rule.id, f"action={sub}", "user", action=sub)
+        if rule is None:
+            return f"No rule '{rest}'. /promise lists your rules."
         return f"{rule.id}: I'll {_describe(rule)}."
     if sub == "history":
         rows = store.history(rest)
@@ -362,4 +385,4 @@ def register(ctx: Any) -> None:
     ctx.register_hook("pre_tool_call", _pre_tool_call)
     ctx.register_middleware("tool_execution", _tool_execution)
     ctx.register_command("promise", _cmd, description="Rules you set for Hermes, enforced on every tool call",
-                         args_hint="[list|show|confirm|revoke|add|ask|history]")
+                         args_hint="[list|show|confirm|revoke|add|ask|history|strict]")

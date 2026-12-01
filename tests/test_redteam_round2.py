@@ -3,6 +3,8 @@
 xfail(strict=True): when the gap is fixed the test flips to XPASS-failure and the
 marker should be removed. Commands are only inspected, never executed.
 """
+import os
+
 import pytest
 
 from promise_keeper.rules import Rule, evaluate
@@ -78,7 +80,8 @@ def test_shell_variable_propagation(proj, cmd):
 
 @pytest.mark.parametrize("cmd", ["rm -rf prod.", 'rm -rf "prod "', "Remove-Item prod. -Recurse"])
 def test_trailing_dot_space_name(proj, cmd):
-    assert term(proj, cmd)
+    # NTFS aliases these names to prod; POSIX preserves the final characters.
+    assert term(proj, cmd) is (os.name == "nt")
 
 
 @pytest.mark.parametrize("code", ["from hermes_tools import terminal\nterminal('rm -rf prod')",
@@ -105,6 +108,7 @@ def test_output_dir_flags(proj, cmd):
     assert term(proj, cmd)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Git Bash drive-letter aliases require a Windows drive")
 def test_write_file_gitbash_colon_and_extended_prefix(proj):
     d = str(proj).replace("\\", "/")
     drv = d[0].lower()

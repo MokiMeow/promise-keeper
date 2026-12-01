@@ -225,6 +225,10 @@ function Pane() {
           jsx('span', { children: `${data.blocked_today} stopped today` })
         ] }) : null
       ] }, 'h'),
+      data.enforcement_mode === 'strict' ? jsxs('div', { style: s.card, children: [
+        jsx(Badge, { variant: 'muted', children: 'Strict · read-only' }),
+        jsx('span', { style: s.empty, children: 'Shell, code, writes and unknown tools are blocked. Change this with /promise strict off.' })
+      ] }, 'strict') : null,
       data.error ? jsx('div', { style: s.empty, children: data.error }, 'e') : null,
       pending.length ? jsx(Section, { label: 'Waiting for your OK', count: pending.length,
         children: pending.map((r) => jsx(PendingCard, { rule: r }, r.id)) }, 'p') : null,
@@ -260,13 +264,14 @@ function Chip() {
   const data = useRules()
   const active = data.rules.filter((r) => r.status === 'active').length
   const pending = data.rules.filter((r) => r.status === 'proposed').length
-  if (!active && !pending) return null
+  const strict = data.enforcement_mode === 'strict'
+  if (!active && !pending && !strict) return null
   return jsx(Tip, {
-    label: `${active} active rule${active === 1 ? '' : 's'} · ${data.blocked_today} stopped today${pending ? ` · ${pending} waiting for your OK` : ''}`,
+    label: `${strict ? 'Strict read-only · ' : ''}${active} active rule${active === 1 ? '' : 's'} · ${data.blocked_today} stopped today${pending ? ` · ${pending} waiting for your OK` : ''}`,
     children: jsxs('span', {
       className: 'inline-flex h-full items-center gap-1 px-1.5 text-[0.6875rem]',
       style: { color: pending ? 'var(--ui-accent)' : 'var(--ui-text-tertiary)', fontVariantNumeric: 'tabular-nums' },
-      children: [jsx(Shield, { size: 12, check: !pending }), jsx('span', { children: pending ? `${active} · ${pending} new` : String(active) })]
+      children: [jsx(Shield, { size: 12, check: !pending }), jsx('span', { children: strict ? 'Strict' : pending ? `${active} · ${pending} new` : String(active) })]
     })
   })
 }

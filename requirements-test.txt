@@ -1,0 +1,5 @@
+# Standalone regression environment. These are test tools, not plugin runtime dependencies.
+pytest==9.0.2
+fastapi==0.133.1
+httpx==0.28.1
+starlette==1.9.0

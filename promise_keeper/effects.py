@@ -557,6 +557,9 @@ _PS_VALUE = {"-path", "-literalpath", "-destination", "-value", "-name", "-itemt
              "-target", "-delimiter", "-inputobject", "-argumentlist", "-workingdirectory", "-pspath", "-lp"}
 _CMD_SLASH = {"del", "erase", "rd", "rmdir", "copy", "move", "ren", "rename", "xcopy", "robocopy", "md", "mkdir",
               "attrib", "icacls", "takeown"}
+_WINDOWS_FS_PATHS = (_CONTENT | (_CMD_SLASH - {"mkdir", "rmdir"}) |
+                     {"remove-item", "ri", "move-item", "mi", "rename-item", "rni", "copy-item", "cpi",
+                      "new-item", "ni", "tee-object", "ps-method", "start-process"})
 _DEVNULL = {"/dev/null", "nul", "$null", "/dev/stdout", "/dev/stderr", "/dev/tty", "con"}
 _ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\+?=(.*)$", re.S)
 
@@ -1141,6 +1144,17 @@ class Reader:
         except (OSError, ValueError):
             return False
 
+    def _windows_bases(self, base: str) -> tuple[str, ...]:
+        """Keep the native cwd prefix; only added shell components gain aliases."""
+        mapped = base
+        for prefix in (self.out.cwd, self._abs(self.out.cwd, ""), self.cwd):
+            if prefix and (base == prefix or base.startswith(prefix + "/") or base.startswith(prefix + "\\")):
+                mapped = prefix + base[len(prefix):].replace("\\", "/")
+                break
+        else:
+            mapped = base.replace("\\", "/")
+        return (base, mapped) if mapped != base else (base,)
+
     def path(self, kind: str, p: str, st: _State, src: str, flags: Iterable[str] = (), dyn: Optional[str] = None) -> None:
         p = _PS_PROVIDER.sub("", p or "")
         if not p or p.lower() in _DEVNULL:
@@ -1162,6 +1176,15 @@ class Reader:
             if kind == "delete":
                 g.add("nofollow")
             self.out.add(kind, q, PARSED, src, st.base, g)
+            # Retain the native reading and cwd. Only the command's path
+            # argument gains a Windows-provider interpretation on POSIX.
+            if os.name != "nt" and src in _WINDOWS_FS_PATHS and "\\" in q:
+                self.out.add(kind, q.replace("\\", "/"), PARSED, src, st.base, g)
+            if os.name != "nt" and src in _WINDOWS_FS_PATHS:
+                for base in self._windows_bases(st.base)[1:]:
+                    self.out.add(kind, q, PARSED, src, base, g)
+                    if "\\" in q:
+                        self.out.add(kind, q.replace("\\", "/"), PARSED, src, base, g)
 
     def dest(self, src: str, dst: str, st: _State) -> str:
         if dst.endswith(("/", "\\")) or self._isdir(st.base, dst):
@@ -2177,18 +2200,27 @@ class Reader:
             self.out.add("opaque", "patch " + " ".join(args), OPAQUE, "patch", st.base, {"writes", "dynamic"})
 
     def script(self, p: str, st: _State, depth: int, lang: str) -> None:
-        text = self._read(st.base, p)
-        if text is None or depth >= _MAX_DEPTH:
+        if depth >= _MAX_DEPTH:
             return
-        first = text.split("\n", 1)[0]
-        if lang == "sh" and first.startswith("#!") and re.search(r"python|node|ruby|perl", first):
-            lang = re.search(r"python|node|ruby|perl", first).group(0)
-        if lang in ("sh",):
-            self.run(text, st.base, depth + 1, False, st.vars)
-        elif lang in ("ps", "cmd"):
-            self.run(text, st.base, depth + 1, True, st.vars)
-        else:
-            self.code(text, st, lang, depth + 1)
+        paths = [p]
+        if os.name != "nt" and lang in ("ps", "cmd") and "\\" in p:
+            paths.append(p.replace("\\", "/"))
+        bases = self._windows_bases(st.base) if os.name != "nt" and lang in ("ps", "cmd") else (st.base,)
+        for base in bases:
+            for path in paths:
+                text = self._read(base, path)
+                if text is None:
+                    continue
+                language = lang
+                first = text.split("\n", 1)[0]
+                if language == "sh" and first.startswith("#!") and re.search(r"python|node|ruby|perl", first):
+                    language = re.search(r"python|node|ruby|perl", first).group(0)
+                if language == "sh":
+                    self.run(text, base, depth + 1, False, st.vars)
+                elif language in ("ps", "cmd"):
+                    self.run(text, base, depth + 1, True, st.vars)
+                else:
+                    self.code(text, st, language, depth + 1)
 
     def repo_root(self, base: str) -> str:
         """The folder holding .git for `base` (git commands rewrite the whole working tree), else base."""

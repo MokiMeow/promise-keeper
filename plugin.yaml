@@ -1,5 +1,5 @@
 name: promise-keeper
-version: 0.1.0
+version: 0.2.0
 manifest_version: 2
 description: "Tell Hermes a rule once. It's enforced on every tool call, quoting your own words, and only you can change it."
 author: Mohith

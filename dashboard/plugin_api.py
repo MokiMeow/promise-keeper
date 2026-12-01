@@ -81,7 +81,8 @@ async def rules():
         d.update(summary=_describe(r), target=_target(r), coverage=r.coverage(),
                  blocks=counts.get(r.id, 0), last=last.get(r.id))
         out.append(d)
-    return {"rules": out, "recent": recent, "blocked_today": blocked_today}
+    return {"rules": out, "recent": recent, "blocked_today": blocked_today,
+            "enforcement_mode": s.enforcement_mode()}
 
 
 def _target(r) -> str:
@@ -94,11 +95,9 @@ def _target(r) -> str:
 
 def _change(rule_id: str, status: str, event: str):
     s = store()
-    r = s.get(rule_id)
+    r = s.update(rule_id, event, "user", "desktop", status=status)
     if r is None:
         raise HTTPException(404, "no such rule")
-    r.status = status
-    s.save(r, event, "user", "desktop")
     return {"ok": True, "id": r.id, "status": r.status}
 
 
@@ -117,9 +116,7 @@ async def mode(rule_id: str, mode: str):
     if mode not in ("ask", "block"):
         raise HTTPException(400, "mode is ask or block")
     s = store()
-    r = s.get(rule_id)
-    if r is None or r.status == "revoked":
+    r = s.update(rule_id, f"action={mode}", "user", "desktop", action=mode, include_revoked=False)
+    if r is None:
         raise HTTPException(404, "no such rule")
-    r.action = mode
-    s.save(r, f"action={mode}", "user", "desktop")
     return {"ok": True, "id": r.id, "action": r.action}

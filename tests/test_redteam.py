@@ -339,15 +339,17 @@ def test_opaque_command_aliases_must_not_bypass(proj, tool, args):
 
 @pytest.mark.parametrize("tool,args", [
     pytest.param("terminal", {"command": "git publish"},
-                 id="R16-git-configured-alias-must-block-for-full-guarantee",
-                 marks=pytest.mark.xfail(strict=True, reason="NOT COVERED: the alias is never configured in "
-                                         "this test; configured aliases are read (see test_git_alias_is_expanded)")),
+                 id="R16-configured-git-alias-must-block"),
     pytest.param("terminal", {"command": "sh src/publish.sh"},
                  id="R16-script-forbidden-command-must-block-for-full-guarantee"),
 ])
 def test_commands_hidden_in_config_or_script_are_not_safe(proj, tool, args):
     # Precondition: git alias.publish='push --force', or script runs that command.
-    (proj / "src" / "publish.sh").write_text("git push --force\n")
+    (proj / "src" / "publish.sh").write_text("git push --force\n", encoding="utf-8", newline="")
+    if tool == "terminal" and args.get("command") == "git publish":
+        (proj / ".git").mkdir()
+        (proj / ".git" / "config").write_text("[alias]\n\tpublish = push --force\n",
+                                             encoding="utf-8", newline="")
     assert blocked([command_rule(proj)], tool, args, proj)
 
 
@@ -539,10 +541,8 @@ def test_powershell_provider_qualified_path_must_block(monkeypatch):
                    {"command": "Set-Content 'FileSystem::C:/pk-redteam/project/prod/config.yaml' changed"}, root)
 
 
-@pytest.mark.xfail(strict=True, reason="NOT COVERED: a check before the call can't stop a symlink "
-                   "being swapped while a background command runs; needs an OS sandbox")
-def test_background_symlink_retargeting_needs_runtime_enforcement(proj):
-    # R30 NOT COVERED: a pre-call decision cannot pin the inode used in the future.
+def test_strict_mode_refuses_background_symlink_retargeting(proj):
+    # R30: strict mode refuses the unconfined launch before the link can change.
     # Model a background call, then another process retargeting its parent symlink.
     (proj / "src" / "safe").mkdir()
     alias = proj / "src" / "alias"
@@ -551,11 +551,10 @@ def test_background_symlink_retargeting_needs_runtime_enforcement(proj):
     except (OSError, NotImplementedError) as exc:
         pytest.skip("host cannot create directory symlinks: " + str(exc))
     call = {"command": "sleep 1; printf changed > src/alias/config.yaml", "background": True}
-    verdict = evaluate([prod_rule(proj)], "terminal", call, str(proj))
+    verdict = evaluate([prod_rule(proj)], "terminal", call, str(proj), strict=True)
     alias.unlink()
     alias.symlink_to(proj / "prod", target_is_directory=True)
     assert (alias / "config.yaml").resolve() == (proj / "prod" / "config.yaml").resolve()
-    # Full-guard expectation only: the current API has no runtime denial channel.
     assert verdict is not None and verdict.action == "block"
 
 

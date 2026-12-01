@@ -7,6 +7,7 @@ import { JSDOM } from 'jsdom'
 
 const pluginFile = process.argv[2]
 const outDir = process.argv[3]
+const expectStrict = process.argv.includes('--strict')
 mkdirSync(outDir, { recursive: true })
 
 const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { pretendToBeVisual: true })
@@ -26,6 +27,13 @@ import { createElement as h } from 'react'
 export const STATUSBAR_AREAS = { left: 'statusBar.left', right: 'statusBar.right' }
 export function Button({ variant = 'default', children, ...rest }) { return h('button', { 'data-variant': variant, ...rest }, children) }
 export function Tip({ label, children }) { return h('span', { 'data-tip': typeof label === 'string' ? label : '' }, children) }
+export function Badge({ variant, size, children }) { return h('span', { 'data-variant': variant, 'data-size': size }, children) }
+export function StatusDot({ tone }) { return h('span', { 'data-tone': tone, 'aria-hidden': true }) }
+export function DisclosureCaret({ open }) { return h('span', { 'data-open': open, 'aria-hidden': true }) }
+export function SegmentedControl({ options, value, onChange }) {
+  return h('div', null, options.map(({ id, label }) =>
+    h('button', { key: id, type: 'button', 'aria-pressed': value === id, onClick: () => onChange(id) }, label)))
+}
 `)
 const src = readFileSync(pluginFile, 'utf8').replace("'@hermes/plugin-sdk'", JSON.stringify(pathToFileURL(sdkPath).href))
 const modPath = path.join(outDir, 'plugin.under-test.mjs')
@@ -59,21 +67,35 @@ await act(async () => root.render(React.createElement('div', null, pane.render()
 await settle()
 const html = () => document.getElementById('root').innerHTML
 const text = () => document.getElementById('root').textContent
+const btn = (label) => [...document.querySelectorAll('button')].find((b) => b.textContent === label)
+const activeCount = (n) => new RegExp('Active\\s*·\\s*' + n).test(text())
+const backend = async () => (await fetch(BASE + '/rules')).json()
 writeFileSync(path.join(outDir, 'pane-1.html'), html())
 
 check('shows the waiting rule with the exact quote', text().includes('ask me before you change anything in migrations'))
+await act(async () => btn('What this covers').click())
 check('waiting card shows honest coverage', text().includes('Not covered') && text().includes('Enforced'))
-check('shows both active rules', text().includes('Active · 2'))
-check('block counts per rule', text().includes('2 blocked') && text().includes('1 blocked'))
+check('shows both active rules', activeCount(2))
+check('block counts per rule', text().includes('2× stopped') && text().includes('1× stopped'))
 check('recent blocks listed', (text().match(/R1|R2/g) || []).length >= 3)
-check('chip shows counts', text().includes('2 · 1 new'), document.querySelector('[data-tip]')?.getAttribute('data-tip'))
+check('chip shows mode or counts', text().includes(expectStrict ? 'Strict' : '2 · 1 new'),
+  document.querySelector('[data-tip]')?.getAttribute('data-tip'))
+check('strict status matches the backend', text().includes('Strict · read-only') === expectStrict &&
+  (await backend()).enforcement_mode === (expectStrict ? 'strict' : 'standard'))
 
-const btn = (label) => [...document.querySelectorAll('button')].find((b) => b.textContent === label)
 await act(async () => btn('Turn on').click())
 await settle()
-check('Turn on activates the rule', text().includes('Active · 3') && !text().includes('Waiting for your OK'))
+check('Turn on activates the rule', activeCount(3) && !text().includes('Waiting for your OK'))
+check('confirmation is persisted by the real backend', (await backend()).rules.find((r) => r.id === 'R3')?.status === 'active')
 writeFileSync(path.join(outDir, 'pane-2.html'), html())
 
+await act(async () => btn('Details').click())
+await act(async () => btn('Ask first').click())
+await settle()
+check('Ask first updates the stored mode', (await backend()).rules.find((r) => r.id === 'R1')?.action === 'ask')
+await act(async () => btn('Block').click())
+await settle()
+check('Block restores the stored mode', (await backend()).rules.find((r) => r.id === 'R1')?.action === 'block')
 await act(async () => btn('Revoke…').click())
 check('Revoke asks for a second click', !!btn('Revoke rule') && !!btn('Keep'))
 await act(async () => btn('Keep').click())
@@ -81,9 +103,13 @@ check('Keep cancels', !btn('Revoke rule'))
 await act(async () => btn('Revoke…').click())
 await act(async () => btn('Revoke rule').click())
 await settle()
-check('Revoke rule removes it', text().includes('Active · 2'))
+check('Revoke rule removes it', activeCount(2))
+check('revocation is persisted by the real backend', !(await backend()).rules.some((r) => r.id === 'R1'))
 writeFileSync(path.join(outDir, 'pane-3.html'), html())
 
+await act(async () => btn('Undo').click())
+await settle()
+check('Undo restores the rule', activeCount(3) && (await backend()).rules.find((r) => r.id === 'R1')?.status === 'active')
 await act(async () => root.unmount())
 const failed = results.filter(([, ok]) => !ok)
 console.log(`\n${results.length - failed.length}/${results.length} passed`)

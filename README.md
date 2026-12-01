@@ -78,13 +78,15 @@ The Promises panel appears in Hermes Desktop on the right, with a shield in the 
 - **Storage:** rules and history live in SQLite under Hermes's plugin data folder (`plugin-data/promise-keeper`).
   Block history keeps the tool, a short "what" (the command or path) and the reason, never file contents.
 - **Reads outside its own data:** to check a call before it runs, Promise Keeper reads files the call is about to
-  run: shell scripts, `Makefile`, `package.json` scripts, `.git/config` and `~/.gitconfig` (aliases only). Each read
-  is size-capped and nothing is stored or sent anywhere.
+  run: shell scripts, `Makefile`, `package.json` scripts, `.git/config` and `~/.gitconfig` (aliases only).
+  Script and task-file reads are size-capped. Git configuration is streamed to find aliases and is not
+  size-capped. Nothing from these reads is stored or sent anywhere.
 - **Self-protection (rule R0, always on):** agents can't edit the rule store or the plugin's code, run
   `hermes plugins disable|remove promise-keeper`, call Promise Keeper's HTTP routes, or read the dashboard session
   token.
-- **Fails closed:** if a check itself errors, the call is blocked. The middleware never raises, because Hermes skips a
-  middleware that raises.
+- **Fails closed:** if a check itself errors, the call is blocked. The middleware does not let its own checking
+  errors escape, because Hermes skips a middleware that raises before calling the tool. Errors from the tool
+  itself propagate normally.
 - **Limit worth knowing:** Hermes's dashboard routes are guarded by a per-run session token. Hermes keeps it out of
   agent processes, and R0 blocks the obvious ways to fetch it. A process that obtains it anyway is as trusted as the
   UI, for every Hermes control, not just this one.
@@ -99,13 +101,40 @@ The Promises panel appears in Hermes Desktop on the right, with a shield in the 
 | CaMeL Guard | defends against injected instructions from tools and the web. Promise Keeper defends *your* instructions |
 | memory plugins | remember what you said; the model may still not follow it |
 
+## Optional strict read-only mode
+
+Use `/promise strict on` to permit only the trusted built-in `read_file` and `search_files` tools.
+All shell, code, write, patch and unknown-tool calls are refused before effect analysis or delegation.
+This includes background commands whose paths could change after a preflight check. Existing rules
+continue to apply to the permitted read tools. `/promise strict status` reports the saved policy;
+`/promise strict off` restores standard checks. The Promises pane and status chip show when strict
+mode is on.
+
+Strict mode is opt-in and applies to new tool calls. It does not stop processes already running,
+contain code outside Hermes, or sandbox trusted runtime/plugin code. It ignores sandbox claims
+in tool arguments and environment variables. There is no verified sandboxed-write integration in
+this plugin; strict mode keeps those operations blocked. For sandboxed writes, whole-process OS
+containment needs a separate verified integration and policy.
+
+Standard mode preserves existing behavior, including its documented preflight and opaque-command
+limits. The alias regression now configures its actual Git alias, and the symlink-race specification
+verifies refusal under strict mode rather than claiming runtime confinement.
+
 ## Testing
 
 ```
-pytest                                   # 670+ tests
+python -m pip install -r requirements-test.txt  # isolated development environment
+python scripts/test_isolated.py --output <new-test-output-directory>
 python scripts/live_e2e.py <hermes-src>  # full flow inside a real Hermes install
+python scripts/live_regression.py <hermes-src>  # real approval gate, with test callbacks
 scripts/desktop-check/                   # mounts the panel against the real backend and clicks through it
 ```
+
+Both live scripts create and enable a disposable profile before importing Hermes. They refuse an
+already-loaded host and check the database path before destructive probes. Test profiles are retained
+under the temporary directory for inspection.
+The isolated unit runner refuses to reuse an output directory and keeps Git and Hermes state local to it.
+CI is configured to run the unit suite on Linux and Windows with Python 3.12 and 3.14.
 
 - `tests/test_redteam*.py`: three independent red-team rounds (190 cases, then about 700 and about 1,300
   probes aimed at what models actually emit on Windows: Git Bash `/e/` paths, `cmd //c`, `cp -f`, pipes into
@@ -116,6 +145,9 @@ scripts/desktop-check/                   # mounts the panel against the real bac
   fixed and have tests.
 - `tests/test_everyday.py`: everyday commands that must never be blocked. A guard that cries wolf gets switched
   off.
+- `tests/test_properties.py`: 20,000 seeded enforcement cases and 1,000 serialization roundtrips.
+- `tests/test_store_resilience.py`: concurrent writers, failed transactions, process-crash recovery and old JSON.
+- `tests/test_dashboard.py`: actual ASGI router controls and persisted rule/history checks.
 - `tests/test_detect.py` and `tests/test_detect_round2.py`: how people actually say rules in chat, and what must
   *not* become a rule (questions, "my boss said…", pasted logs and code, "it's fine to edit prod now"). On a
   185-message set the detector catches 98% of rules with no false alarms.
