@@ -32,7 +32,10 @@ for (const strict of [false, true]) {
       execFileSync(python, [seed, home, ...(strict ? ['--strict'] : [])])
       writeMockProviderConfig(home, mock.url, undefined, 'plugins:\n  enabled:\n    - promise-keeper\n')
       const snapshot = () => JSON.parse(execFileSync(python, [seed, home, '--show'], { encoding: 'utf8' }))
-      const launched = await launchDesktop(buildAppEnv(sandbox, { OPENAI_API_KEY: 'test-only-local-mock' }))
+      const launched = await launchDesktop(buildAppEnv(sandbox, {
+        HERMES_DESKTOP_PYTHON: python,
+        OPENAI_API_KEY: 'test-only-local-mock',
+      }))
       app = launched.app
       const page = launched.page
       const errors: string[] = []
